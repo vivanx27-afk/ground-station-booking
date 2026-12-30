@@ -1,75 +1,61 @@
 /**
- * Ground Station Scheduler — Step 2
+ * Ground Station Scheduler — Upgraded Engine
  *
- * Implements two scheduling strategies over predicted passes:
- *   1. Priority scheduler: books higher priority first, then prefers lower
- *      weather risk and higher peak elevation (and earlier start as tie-break).
- *   2. First-Come-First-Served (FCFS): books strictly in chronological order
- *      so we can compare it side-by-side against Priority scheduling.
+ * Scheduling method: DETERMINISTIC GREEDY HEURISTIC (fast & explainable).
+ * Note: This is NOT a global solver (like ILP or branch-and-bound). It picks
+ * the best-ranked available pass in each round and does not backtrack.
  *
- * Constraints enforced by BOTH strategies:
- *   - Offline stations cannot accept bookings.
- *   - Each ground station can handle only ONE contact at a time, with a
- *     5-minute turnaround gap before/after another contact.
- *   - Each satellite can handle only ONE contact at a time, with a
- *     5-minute gap before/after another contact.
- *   - Each satellite is booked at most `contactsNeeded` times.
- *
- * Every rejected pass includes:
- *   - a plain-English reason,
- *   - the exact blocking booking (when blocked by a conflict), and
- *   - the next free pass for that satellite (when one exists).
+ * Upgrades included:
+ *   1. Weather safety cutoff: passes where weatherRisk > maxWeatherRisk (default
+ *      80%) are rejected with reasonCode 'WEATHER_RISK'.
+ *   2. Round-robin fairness within equal priority: within each priority level
+ *      (P3 -> P2 -> P1), round 1 tries to give every satellite 1 contact before
+ *      round 2 gives a second contact, etc.
+ *   3. Cost vs Coverage slider (costWeight 0..100):
+ *        0   = prefer coverage / clearest sky / highest elevation
+ *        100 = prefer cheaper stations ($/min)
+ *   4. Operator overrides (lockedPassIds): manually locked passes are honored
+ *      first (when station is online), and everything else rearranges around them.
+ *   5. Honest explanations for every rejected pass + plain-English change story.
  */
 
 export const GAP_MINUTES = 5;
 export const GAP_MS = GAP_MINUTES * 60 * 1000;
+export const DEFAULT_MAX_WEATHER_RISK = 80;
+export const DEFAULT_URGENT_WAIT_WARNING_MIN = 360; // 6 hours
 
-/**
- * Format an ISO timestamp as short UTC HH:MM for readable explanations.
- */
 function shortTime(isoString) {
   return isoString.slice(11, 16) + ' UTC';
 }
 
 /**
  * True if two passes are closer than `gapMs` apart (overlapping or not enough gap).
- * Example: if pass A ends at 10:00 and pass B starts at 10:05 with gapMs = 5 min,
- * they do NOT conflict. If pass B starts at 10:04:59, they DO conflict.
  */
 export function conflictsWithGap(passA, passB, gapMs = GAP_MS) {
   return passA.startMs < passB.endMs + gapMs && passB.startMs < passA.endMs + gapMs;
 }
 
 /**
- * Sort comparator for Priority scheduling:
- *   1. Higher priority first (3 = urgent, 2 = medium, 1 = normal)
- *   2. Lower weather risk first (0% is clearest)
- *   3. Higher peak elevation first (stronger radio signal)
- *   4. Earlier start time as final tie-breaker
+ * Score a pass within its priority round based on the Cost vs Coverage slider.
+ * Lower score = preferred.
+ *   - costWeight = 0   -> focus on low weather risk & high peak elevation
+ *   - costWeight = 100 -> focus heavily on lower price per minute
  */
-function comparePriorityOrder(a, b) {
-  if (b.priority !== a.priority) return b.priority - a.priority;
-  if (a.weatherRisk !== b.weatherRisk) return a.weatherRisk - b.weatherRisk;
-  if (b.peakElevation !== a.peakElevation) return b.peakElevation - a.peakElevation;
-  if (a.startMs !== b.startMs) return a.startMs - b.startMs;
-  return a.satelliteName.localeCompare(b.satelliteName);
+export function scorePass(pass, { costWeight = 25, maxPrice = 30 } = {}) {
+  const cw = Math.max(0, Math.min(100, costWeight)) / 100;
+  const normWeather = pass.weatherRisk / 100; // 0 (clear) .. 1 (stormy)
+  const normElevPenalty = 1 - Math.min(90, pass.peakElevation) / 90; // 0 (zenith) .. 1 (horizon)
+  const normPrice = maxPrice > 0 ? Math.min(1, pass.pricePerMin / maxPrice) : 0; // 0 (free) .. 1 (max)
+
+  const qualityPenalty = normWeather * 0.65 + normElevPenalty * 0.35;
+  return qualityPenalty * (1 - cw) + normPrice * cw;
 }
 
-/**
- * Sort comparator for First-Come-First-Served (FCFS):
- *   1. Earlier start time first
- *   2. Satellite name as tie-breaker
- */
 function compareFcfsOrder(a, b) {
   if (a.startMs !== b.startMs) return a.startMs - b.startMs;
   return a.satelliteName.localeCompare(b.satelliteName);
 }
 
-/**
- * Refresh station status/weather on passes from the current `stations` array.
- * This lets us rebuild schedules immediately when a station goes offline or
- * its weather changes — without re-running orbital propagation.
- */
 export function applyStationState(passes, stations) {
   const stationMap = new Map(stations.map((s) => [s.name, s]));
   return passes.map((pass) => {
@@ -85,10 +71,6 @@ export function applyStationState(passes, stations) {
   });
 }
 
-/**
- * Refresh satellite priority / contactsNeeded on passes from the current
- * `satellites` array (useful when an urgent request updates a satellite).
- */
 export function applySatelliteState(passes, satellites) {
   const satMap = new Map(satellites.map((s) => [s.name, s]));
   return passes.map((pass) => {
@@ -102,10 +84,6 @@ export function applySatelliteState(passes, satellites) {
   });
 }
 
-/**
- * Create a lightweight summary of a booking to attach as `blockingBooking`
- * or `nextFreePass` inside rejection explanations.
- */
 function summarizePass(pass) {
   return {
     id: pass.id,
@@ -122,17 +100,16 @@ function summarizePass(pass) {
 }
 
 /**
- * Find the earliest free pass for the same satellite starting after
- * `afterPass.startMs` that is online and not blocked by a DIFFERENT booking.
- * If that pass was chosen as the satellite's fallback booking, `alreadyBooked`
- * is set to true so the UI can clearly tell the user.
+ * Find the earliest future pass for the same satellite that is online, within
+ * weather limits, and not blocked by a different booking.
  */
-function findNextFreePass(afterPass, allPassesChronological, booked, gapMs) {
+function findNextFreePass(afterPass, allPassesChronological, booked, gapMs, maxWeatherRisk) {
   for (const candidate of allPassesChronological) {
     if (candidate.satelliteName !== afterPass.satelliteName) continue;
     if (candidate.id === afterPass.id) continue;
     if (candidate.startMs <= afterPass.startMs) continue;
     if (!candidate.stationOnline) continue;
+    if (candidate.weatherRisk > maxWeatherRisk) continue;
 
     const alreadyBooked = booked.some((existing) => existing.id === candidate.id);
     if (alreadyBooked) {
@@ -154,23 +131,20 @@ function findNextFreePass(afterPass, allPassesChronological, booked, gapMs) {
 }
 
 /**
- * Core greedy scheduler shared by both Priority and FCFS strategies.
- *
- * @param {Array} passes     - Candidate passes from predictPasses()
- * @param {Object} options
- *   - strategy: 'priority' | 'fcfs' (default: 'priority')
- *   - satellites: optional array (used for accurate requested contact counts)
- *   - stations: optional array (used for full station utilization rows)
- *   - windowHours: number (default: 24)
- *   - gapMinutes: number (default: 5)
+ * Core scheduler shared by both Priority (greedy round-robin) and FCFS.
  */
 export function buildSchedule(passes, options = {}) {
   const strategy = options.strategy === 'fcfs' ? 'fcfs' : 'priority';
   const windowHours = options.windowHours ?? 24;
-  const gapMs = (options.gapMinutes ?? GAP_MINUTES) * 60 * 1000;
+  const gapMinutes = options.gapMinutes ?? GAP_MINUTES;
+  const gapMs = gapMinutes * 60 * 1000;
+  const maxWeatherRisk = options.maxWeatherRisk ?? DEFAULT_MAX_WEATHER_RISK;
+  const costWeight = options.costWeight ?? 25;
+  const lockedIds = new Set(options.lockedPassIds || []);
 
-  // Apply latest station/satellite state if provided so outage, weather, and
-  // urgent-request updates take effect right away.
+  // Optional partial outage for What-If mode: stationName unavailable at/after fromTimeMs
+  const partialOutage = options.partialOutage || null;
+
   let workingPasses = [...passes];
   if (options.stations) {
     workingPasses = applyStationState(workingPasses, options.stations);
@@ -179,118 +153,267 @@ export function buildSchedule(passes, options = {}) {
     workingPasses = applySatelliteState(workingPasses, options.satellites);
   }
 
-  // Sort passes according to the chosen strategy.
-  const orderedPasses = [...workingPasses].sort(
-    strategy === 'fcfs' ? compareFcfsOrder : comparePriorityOrder
+  // Max price used only to normalize the Cost vs Coverage slider cleanly.
+  const maxPrice = Math.max(
+    1,
+    ...workingPasses.map((p) => p.pricePerMin || 0)
   );
 
-  // Chronological list for finding "next free pass" suggestions.
   const chronologicalPasses = [...workingPasses].sort(compareFcfsOrder);
 
   const booked = [];
-  const rejected = [];
-  const decisions = [];
+  const decidedIds = new Set();
+  const decisionsById = new Map();
   const bookedPerSat = new Map();
 
-  for (const pass of orderedPasses) {
-    const satBookedCount = bookedPerSat.get(pass.satelliteName) ?? 0;
-
-    // 1. Check station availability first.
+  function isUnavailableForOutage(pass) {
     if (!pass.stationOnline) {
-      const entry = {
-        status: 'rejected',
-        pass,
-        reasonCode: 'STATION_OFFLINE',
-        reason: `${pass.stationName} is currently offline.`,
-        blockingBooking: null,
-        nextFreePass: null, // filled after final bookings are known
-      };
-      rejected.push(entry);
-      decisions.push(entry);
-      continue;
+      return `${pass.stationName} is currently offline.`;
     }
-
-    // 2. Check if this satellite already got all requested contacts.
-    if (satBookedCount >= pass.contactsNeeded) {
-      const entry = {
-        status: 'rejected',
-        pass,
-        reasonCode: 'QUOTA_MET',
-        reason: `${pass.satelliteName} already has all ${pass.contactsNeeded} requested contact(s) booked.`,
-        blockingBooking: null,
-        nextFreePass: null,
-      };
-      rejected.push(entry);
-      decisions.push(entry);
-      continue;
+    if (
+      partialOutage &&
+      pass.stationName === partialOutage.stationName &&
+      pass.endMs > partialOutage.fromTimeMs
+    ) {
+      return `${pass.stationName} simulated offline from ${shortTime(new Date(partialOutage.fromTimeMs).toISOString())}.`;
     }
+    return null;
+  }
 
-    // 3. Check for station conflict (same antenna within 5-minute gap).
-    const stationBlocker = booked.find(
-      (b) => b.stationName === pass.stationName && conflictsWithGap(pass, b, gapMs)
-    );
-    if (stationBlocker) {
-      const entry = {
-        status: 'rejected',
-        pass,
-        reasonCode: 'STATION_CONFLICT',
-        reason: `${pass.stationName} is busy with ${stationBlocker.satelliteName} (P${stationBlocker.priority}) from ${shortTime(stationBlocker.startTime)} to ${shortTime(stationBlocker.endTime)} (${options.gapMinutes ?? GAP_MINUTES}-min gap rule).`,
-        blockingBooking: summarizePass(stationBlocker),
-        nextFreePass: null, // filled below
-      };
-      rejected.push(entry);
-      decisions.push(entry);
-      continue;
-    }
+  function rejectPass(pass, reasonCode, reason, blockingBooking = null) {
+    decidedIds.add(pass.id);
+    decisionsById.set(pass.id, {
+      status: 'rejected',
+      pass,
+      locked: lockedIds.has(pass.id),
+      reasonCode,
+      reason,
+      blockingBooking: blockingBooking ? summarizePass(blockingBooking) : null,
+      nextFreePass: null,
+    });
+  }
 
-    // 4. Check for satellite conflict (one satellite cannot talk to two stations at once).
-    const satBlocker = booked.find(
-      (b) => b.satelliteName === pass.satelliteName && conflictsWithGap(pass, b, gapMs)
-    );
-    if (satBlocker) {
-      const entry = {
-        status: 'rejected',
-        pass,
-        reasonCode: 'SATELLITE_CONFLICT',
-        reason: `${pass.satelliteName} is already talking to ${satBlocker.stationName} from ${shortTime(satBlocker.startTime)} to ${shortTime(satBlocker.endTime)} (${options.gapMinutes ?? GAP_MINUTES}-min gap rule).`,
-        blockingBooking: summarizePass(satBlocker),
-        nextFreePass: null, // filled below
-      };
-      rejected.push(entry);
-      decisions.push(entry);
-      continue;
-    }
-
-    // All checks passed — book this contact!
+  function bookPass(pass, reason, locked = false) {
     booked.push(pass);
-    bookedPerSat.set(pass.satelliteName, satBookedCount + 1);
-    decisions.push({
+    decidedIds.add(pass.id);
+    bookedPerSat.set(pass.satelliteName, (bookedPerSat.get(pass.satelliteName) ?? 0) + 1);
+    decisionsById.set(pass.id, {
       status: 'booked',
       pass,
-      reasonCode: 'BOOKED',
-      reason:
-        strategy === 'priority'
-          ? `Booked by priority (P${pass.priority}, weather ${pass.weatherRisk}%, peak ${pass.peakElevation}°).`
-          : `Booked first-come-first-served (${shortTime(pass.startTime)}).`,
+      locked,
+      reasonCode: locked ? 'LOCKED' : 'BOOKED',
+      reason,
       blockingBooking: null,
       nextFreePass: null,
     });
   }
 
-  // Fill in `nextFreePass` for rejected passes that were NOT already satisfied.
+  function findConflict(pass) {
+    const stationBlocker = booked.find(
+      (b) => b.stationName === pass.stationName && conflictsWithGap(pass, b, gapMs)
+    );
+    if (stationBlocker) {
+      return {
+        code: 'STATION_CONFLICT',
+        blocker: stationBlocker,
+        reason: `${pass.stationName} is busy with ${stationBlocker.satelliteName} (P${stationBlocker.priority}) from ${shortTime(stationBlocker.startTime)} to ${shortTime(stationBlocker.endTime)} (${gapMinutes}-min gap rule).`,
+      };
+    }
+
+    const satBlocker = booked.find(
+      (b) => b.satelliteName === pass.satelliteName && conflictsWithGap(pass, b, gapMs)
+    );
+    if (satBlocker) {
+      return {
+        code: 'SATELLITE_CONFLICT',
+        blocker: satBlocker,
+        reason: `${pass.satelliteName} is already talking to ${satBlocker.stationName} from ${shortTime(satBlocker.startTime)} to ${shortTime(satBlocker.endTime)} (${gapMinutes}-min gap rule).`,
+      };
+    }
+    return null;
+  }
+
+  // Step 0: Honor operator-locked bookings FIRST (when station is online).
+  // The rest of the schedule automatically rearranges around locked bookings.
+  if (lockedIds.size > 0) {
+    const lockedPasses = chronologicalPasses.filter((p) => lockedIds.has(p.id));
+    for (const pass of lockedPasses) {
+      const outageReason = isUnavailableForOutage(pass);
+      if (outageReason) {
+        rejectPass(pass, 'STATION_OFFLINE', `Locked pass could not run: ${outageReason}`);
+        continue;
+      }
+      const conflict = findConflict(pass);
+      if (conflict) {
+        rejectPass(
+          pass,
+          conflict.code,
+          `Locked pass conflict: ${conflict.reason}`,
+          conflict.blocker
+        );
+        continue;
+      }
+      bookPass(pass, 'Locked by operator override.', true);
+    }
+  }
+
+  // Step 1: Filter out passes blocked by offline station or weather risk cutoff.
+  for (const pass of chronologicalPasses) {
+    if (decidedIds.has(pass.id)) continue;
+    const outageReason = isUnavailableForOutage(pass);
+    if (outageReason) {
+      rejectPass(pass, 'STATION_OFFLINE', outageReason);
+      continue;
+    }
+    if (pass.weatherRisk > maxWeatherRisk) {
+      rejectPass(
+        pass,
+        'WEATHER_RISK',
+        `${pass.stationName} weather risk (${pass.weatherRisk}%) exceeds the ${maxWeatherRisk}% safety cutoff.`
+      );
+    }
+  }
+
+  if (strategy === 'fcfs') {
+    // FCFS baseline: strictly chronological order.
+    for (const pass of chronologicalPasses) {
+      if (decidedIds.has(pass.id)) continue;
+      const satBooked = bookedPerSat.get(pass.satelliteName) ?? 0;
+      if (satBooked >= pass.contactsNeeded) {
+        rejectPass(
+          pass,
+          'QUOTA_MET',
+          `${pass.satelliteName} already has all ${pass.contactsNeeded} requested contact(s) booked.`
+        );
+        continue;
+      }
+      const conflict = findConflict(pass);
+      if (conflict) {
+        rejectPass(pass, conflict.code, conflict.reason, conflict.blocker);
+        continue;
+      }
+      bookPass(pass, `Booked first-come-first-served (${shortTime(pass.startTime)}).`);
+    }
+  } else {
+    // Priority greedy heuristic WITH round-robin fairness within equal priority:
+    // Priority 3 -> Priority 2 -> Priority 1.
+    // In each priority tier, round 1 gives every satellite its first contact
+    // before round 2 gives any satellite a second contact.
+    const remainingPasses = chronologicalPasses.filter((p) => !decidedIds.has(p.id));
+    const satMetaMap = new Map();
+    for (const p of remainingPasses) {
+      if (!satMetaMap.has(p.satelliteName)) {
+        satMetaMap.set(p.satelliteName, {
+          name: p.satelliteName,
+          priority: p.priority,
+          contactsNeeded: p.contactsNeeded,
+        });
+      }
+    }
+
+    for (const tier of [3, 2, 1]) {
+      const tierSats = [...satMetaMap.values()]
+        .filter((s) => s.priority === tier)
+        .sort((a, b) => a.name.localeCompare(b.name));
+
+      const maxNeeded = Math.max(0, ...tierSats.map((s) => s.contactsNeeded));
+
+      for (let round = 1; round <= maxNeeded; round++) {
+        // Check each satellite in this priority tier that still has fewer than `round` contacts.
+        // Order satellites by fewest candidate passes first (constrained satellites go first).
+        const roundSats = tierSats
+          .filter((sat) => {
+            const count = bookedPerSat.get(sat.name) ?? 0;
+            return count < round && count < sat.contactsNeeded;
+          })
+          .sort((a, b) => {
+            const aOpts = remainingPasses.filter(
+              (p) => !decidedIds.has(p.id) && p.satelliteName === a.name
+            ).length;
+            const bOpts = remainingPasses.filter(
+              (p) => !decidedIds.has(p.id) && p.satelliteName === b.name
+            ).length;
+            if (aOpts !== bOpts) return aOpts - bOpts;
+            return a.name.localeCompare(b.name);
+          });
+
+        for (const sat of roundSats) {
+          const candidates = remainingPasses
+            .filter((p) => !decidedIds.has(p.id) && p.satelliteName === sat.name)
+            .sort((a, b) => {
+              const sa = scorePass(a, { costWeight, maxPrice });
+              const sb = scorePass(b, { costWeight, maxPrice });
+              if (Math.abs(sa - sb) > 1e-6) return sa - sb;
+              return a.startMs - b.startMs;
+            });
+
+          let firstConflict = null;
+          for (const pass of candidates) {
+            const conflict = findConflict(pass);
+            if (!conflict) {
+              bookPass(
+                pass,
+                `Booked in P${pass.priority} round ${round} (WX ${pass.weatherRisk}%, peak ${pass.peakElevation}°, $${pass.pricePerMin}/min).`
+              );
+              break;
+            }
+            if (!firstConflict) {
+              firstConflict = { pass, conflict };
+            }
+          }
+          void firstConflict;
+        }
+      }
+    }
+
+    // Any remaining undecided passes: explain actual conflict FIRST (so operators
+    // see why overlapping passes were skipped), otherwise mark QUOTA_MET.
+    for (const pass of chronologicalPasses) {
+      if (decidedIds.has(pass.id)) continue;
+      const conflict = findConflict(pass);
+      if (conflict) {
+        rejectPass(pass, conflict.code, conflict.reason, conflict.blocker);
+        continue;
+      }
+      const satBooked = bookedPerSat.get(pass.satelliteName) ?? 0;
+      if (satBooked >= pass.contactsNeeded) {
+        rejectPass(
+          pass,
+          'QUOTA_MET',
+          `${pass.satelliteName} already has all ${pass.contactsNeeded} requested contact(s) booked.`
+        );
+      } else {
+        rejectPass(pass, 'UNSCHEDULED', 'No valid slot assigned.');
+      }
+    }
+  }
+
+  // Final arrays in chronological order.
+  const decisions = chronologicalPasses
+    .map((p) => decisionsById.get(p.id))
+    .filter(Boolean);
+  const rejected = decisions.filter((d) => d.status === 'rejected');
+
+  // Attach nextFreePass for rejected passes that still matter.
   for (const entry of rejected) {
     if (entry.reasonCode !== 'QUOTA_MET') {
       entry.nextFreePass = findNextFreePass(
         entry.pass,
         chronologicalPasses,
         booked,
-        gapMs
+        gapMs,
+        maxWeatherRisk
       );
     }
   }
 
-  // Present final booked contacts chronologically for readability.
   booked.sort(compareFcfsOrder);
+
+  const windowStartMs =
+    options.windowStartMs ??
+    (chronologicalPasses[0] ? chronologicalPasses[0].startMs : Date.now());
+
+  const waitTimes = computeWaitTimes(booked, options.satellites || passes, windowStartMs, windowHours);
 
   const metrics = calculateMetrics({
     booked,
@@ -299,35 +422,32 @@ export function buildSchedule(passes, options = {}) {
     stations: options.stations,
     passes: workingPasses,
     windowHours,
+    waitTimes,
   });
 
   return {
     strategy,
-    gapMinutes: options.gapMinutes ?? GAP_MINUTES,
+    method: strategy === 'priority' ? 'greedy-round-robin' : 'fcfs',
+    gapMinutes,
+    maxWeatherRisk,
+    costWeight,
+    lockedPassIds: [...lockedIds],
     booked,
     rejected,
     decisions,
+    waitTimes,
     metrics,
   };
 }
 
-/**
- * Convenience wrapper for the Priority scheduler.
- */
 export function schedulePriority(passes, options = {}) {
   return buildSchedule(passes, { ...options, strategy: 'priority' });
 }
 
-/**
- * Convenience wrapper for the First-Come-First-Served scheduler.
- */
 export function scheduleFCFS(passes, options = {}) {
   return buildSchedule(passes, { ...options, strategy: 'fcfs' });
 }
 
-/**
- * Run both schedulers on the exact same passes and return a comparison object.
- */
 export function compareSchedules(passes, options = {}) {
   const priority = schedulePriority(passes, options);
   const fcfs = scheduleFCFS(passes, options);
@@ -360,13 +480,79 @@ export function compareSchedules(passes, options = {}) {
 }
 
 /**
- * Compare a previous schedule with a rebuilt schedule (e.g., after a station
- * goes offline, weather changes, or an urgent request is added).
+ * Compute longest gap without ground contact per satellite across the 24h window.
+ * Warns when an urgent (P3) satellite waits longer than `warnMinutes` (default 6h).
  */
-export function diffSchedules(beforeSchedule, afterSchedule) {
+export function computeWaitTimes(
+  booked,
+  satellitesOrPasses,
+  windowStartMs,
+  windowHours = 24,
+  warnMinutes = DEFAULT_URGENT_WAIT_WARNING_MIN
+) {
+  const windowEndMs = windowStartMs + windowHours * 60 * 60 * 1000;
+  const satMap = new Map();
+
+  for (const item of satellitesOrPasses) {
+    const name = item.name || item.satelliteName;
+    if (!satMap.has(name)) {
+      satMap.set(name, {
+        name,
+        priority: item.priority,
+        contactsNeeded: item.contactsNeeded,
+      });
+    }
+  }
+
+  return [...satMap.values()]
+    .map((sat) => {
+      const satBookings = booked
+        .filter((b) => b.satelliteName === sat.name)
+        .sort((a, b) => a.startMs - b.startMs);
+
+      let maxGapMs = 0;
+      let cursor = windowStartMs;
+
+      if (satBookings.length === 0) {
+        maxGapMs = windowEndMs - windowStartMs;
+      } else {
+        for (const b of satBookings) {
+          maxGapMs = Math.max(maxGapMs, Math.max(0, b.startMs - cursor));
+          cursor = Math.max(cursor, b.endMs);
+        }
+        maxGapMs = Math.max(maxGapMs, Math.max(0, windowEndMs - cursor));
+      }
+
+      const maxWaitMinutes = Math.round(maxGapMs / 60000);
+      const maxWaitHours = Number((maxWaitMinutes / 60).toFixed(1));
+      const urgentWarning = sat.priority === 3 && maxWaitMinutes > warnMinutes;
+
+      return {
+        name: sat.name,
+        priority: sat.priority,
+        contactsBooked: satBookings.length,
+        contactsNeeded: sat.contactsNeeded,
+        maxWaitMinutes,
+        maxWaitHours,
+        urgentWarning,
+        warnThresholdHours: Number((warnMinutes / 60).toFixed(1)),
+      };
+    })
+    .sort((a, b) => {
+      if (a.urgentWarning !== b.urgentWarning) return a.urgentWarning ? -1 : 1;
+      return b.maxWaitMinutes - a.maxWaitMinutes;
+    });
+}
+
+/**
+ * Diff two schedules and build a one-sentence plain-English change story.
+ */
+export function diffSchedules(beforeSchedule, afterSchedule, eventLabel = '') {
   const beforeMap = new Map(beforeSchedule.booked.map((b) => [b.id, b]));
   const afterMap = new Map(afterSchedule.booked.map((b) => [b.id, b]));
-  const afterDecisionMap = new Map(afterSchedule.decisions.map((d) => [d.pass.id, d]));
+  const afterDecisionMap = new Map(
+    afterSchedule.decisions.map((d) => [d.pass.id, d])
+  );
 
   const added = [];
   const removed = [];
@@ -392,23 +578,177 @@ export function diffSchedules(beforeSchedule, afterSchedule) {
     }
   }
 
+  const bookedDelta =
+    afterSchedule.metrics.bookedCount - beforeSchedule.metrics.bookedCount;
+  const costDelta = Number(
+    (afterSchedule.metrics.totalCost - beforeSchedule.metrics.totalCost).toFixed(2)
+  );
+  const urgentBookedDelta =
+    afterSchedule.metrics.urgentBooked - beforeSchedule.metrics.urgentBooked;
+
+  const story = buildChangeStory({
+    eventLabel,
+    removed,
+    added,
+    bookedDelta,
+    costDelta,
+  });
+
   return {
     added,
     removed,
     kept,
     hasChanges: added.length > 0 || removed.length > 0,
-    bookedDelta: afterSchedule.metrics.bookedCount - beforeSchedule.metrics.bookedCount,
-    costDelta: Number(
-      (afterSchedule.metrics.totalCost - beforeSchedule.metrics.totalCost).toFixed(2)
-    ),
-    urgentBookedDelta:
-      afterSchedule.metrics.urgentBooked - beforeSchedule.metrics.urgentBooked,
+    bookedDelta,
+    costDelta,
+    urgentBookedDelta,
+    story,
+    beforeSchedule,
+    afterSchedule,
   };
 }
 
 /**
- * Compute honest metrics strictly from the scheduled bookings and loaded data.
+ * Produce one plain-English sentence summarizing what changed after an event.
  */
+export function buildChangeStory({
+  eventLabel,
+  removed,
+  added,
+  bookedDelta,
+  costDelta,
+}) {
+  const prefix = eventLabel ? `${eventLabel}: ` : '';
+  if (removed.length === 0 && added.length === 0) {
+    return `${prefix}No bookings moved — the schedule stayed valid under the current greedy rules.`;
+  }
+
+  // Try to highlight the clearest satellite move (removed + re-added elsewhere).
+  const firstRemoved = removed[0];
+  const matchedAdd = firstRemoved
+    ? added.find((a) => a.satelliteName === firstRemoved.booking.satelliteName)
+    : null;
+
+  const costText = `${costDelta >= 0 ? '+' : '-'}$${Math.abs(costDelta).toFixed(2)}`;
+
+  if (firstRemoved && matchedAdd) {
+    const moreCount = Math.max(0, removed.length - 1);
+    const moreText =
+      moreCount > 0 ? ` (${moreCount} other contact${moreCount === 1 ? '' : 's'} also shifted)` : '';
+    const netText =
+      bookedDelta === 0
+        ? 'all contacts saved'
+        : `${Math.abs(bookedDelta)} contact${Math.abs(bookedDelta) === 1 ? '' : 's'} ${bookedDelta < 0 ? 'lost' : 'added'}`;
+    return `${prefix}${firstRemoved.booking.satelliteName} moved from ${firstRemoved.booking.stationName} to ${matchedAdd.stationName} (${shortTime(matchedAdd.startTime)}) because ${firstRemoved.reason.toLowerCase().replace(/\.$/, '')}${moreText} — ${netText}, cost ${costText}.`;
+  }
+
+  if (added.length > 0 && removed.length === 0) {
+    const a = added[0];
+    return `${prefix}Added ${a.satelliteName} (P${a.priority}) at ${a.stationName} (${shortTime(a.startTime)}) — ${added.length} new booking${added.length === 1 ? '' : 's'}, cost ${costText}.`;
+  }
+
+  if (removed.length > 0 && added.length === 0) {
+    const r = removed[0];
+    return `${prefix}Dropped ${r.booking.satelliteName} at ${r.booking.stationName} (${shortTime(r.booking.startTime)}) because ${r.reason.toLowerCase().replace(/\.$/, '')} — ${removed.length} lost, cost ${costText}.`;
+  }
+
+  return `${prefix}${removed.length} booking${removed.length === 1 ? '' : 's'} removed and ${added.length} rebooked — net ${bookedDelta >= 0 ? '+' : ''}${bookedDelta} contacts, cost ${costText}.`;
+}
+
+/**
+ * What-If mode: simulate one station failing at `fromTimeMs` WITHOUT changing
+ * the live schedule.
+ */
+export function simulateWhatIfOutage(
+  passes,
+  baseSchedule,
+  options,
+  { stationName, fromTimeMs }
+) {
+  const simulated = schedulePriority(passes, {
+    ...options,
+    partialOutage: { stationName, fromTimeMs },
+  });
+
+  const label = `What-if ${stationName} fails at ${shortTime(new Date(fromTimeMs).toISOString())}`;
+  const diff = diffSchedules(baseSchedule, simulated, label);
+
+  // Contacts saved = satellites that had a removed booking AND received a new replacement.
+  const addedSats = new Set(diff.added.map((a) => a.satelliteName));
+  const saved = diff.removed.filter((r) => addedSats.has(r.booking.satelliteName));
+  const lostCount = Math.max(0, -diff.bookedDelta);
+
+  return {
+    stationName,
+    fromTimeMs,
+    simulated,
+    diff,
+    savedCount: saved.length,
+    lostCount,
+  };
+}
+
+/**
+ * Station stress test: remove each online station one at a time and rank which
+ * outage hurts the network the most (helps operators see where backup is needed).
+ */
+export function runStationStressTest(passes, baseSchedule, options) {
+  const stations = options.stations || [];
+
+  return stations
+    .map((st) => {
+      if (!st.online) {
+        return {
+          name: st.name,
+          currentlyOnline: false,
+          contactsLost: 0,
+          urgentLost: 0,
+          rerouted: 0,
+          costDelta: 0,
+          maxWaitDeltaMin: 0,
+          impactScore: 0,
+        };
+      }
+
+      const nextStations = stations.map((s) =>
+        s.name === st.name ? { ...s, online: false } : s
+      );
+      const rebuilt = schedulePriority(passes, {
+        ...options,
+        stations: nextStations,
+      });
+      const diff = diffSchedules(baseSchedule, rebuilt, `${st.name} stress test`);
+
+      const contactsLost = Math.max(0, -diff.bookedDelta);
+      const urgentLost = Math.max(0, -diff.urgentBookedDelta);
+      const baseMaxWait = Math.max(
+        0,
+        ...baseSchedule.waitTimes.map((w) => w.maxWaitMinutes)
+      );
+      const nextMaxWait = Math.max(
+        0,
+        ...rebuilt.waitTimes.map((w) => w.maxWaitMinutes)
+      );
+      const maxWaitDeltaMin = nextMaxWait - baseMaxWait;
+
+      // Simple transparent impact ranking: lost urgent contacts weigh highest.
+      const impactScore =
+        urgentLost * 100 + contactsLost * 25 + diff.added.length * 4 + Math.max(0, diff.costDelta / 25);
+
+      return {
+        name: st.name,
+        currentlyOnline: true,
+        contactsLost,
+        urgentLost,
+        rerouted: diff.added.length,
+        costDelta: diff.costDelta,
+        maxWaitDeltaMin,
+        impactScore: Number(impactScore.toFixed(1)),
+      };
+    })
+    .sort((a, b) => b.impactScore - a.impactScore);
+}
+
 function calculateMetrics({
   booked,
   rejected,
@@ -416,8 +756,8 @@ function calculateMetrics({
   stations,
   passes,
   windowHours,
+  waitTimes,
 }) {
-  // Derive satellite metadata if caller didn't pass `satellites` explicitly.
   const satMap = new Map();
   if (satellites) {
     for (const s of satellites) {
@@ -439,7 +779,6 @@ function calculateMetrics({
     }
   }
 
-  // Derive station metadata if caller didn't pass `stations` explicitly.
   const stationMap = new Map();
   if (stations) {
     for (const s of stations) {
@@ -495,6 +834,9 @@ function calculateMetrics({
   const offlineRejections = rejected.filter(
     (r) => r.reasonCode === 'STATION_OFFLINE'
   ).length;
+  const weatherRejections = rejected.filter(
+    (r) => r.reasonCode === 'WEATHER_RISK'
+  ).length;
   const quotaSkipped = rejected.filter((r) => r.reasonCode === 'QUOTA_MET').length;
 
   const windowMinutes = windowHours * 60;
@@ -532,15 +874,21 @@ function calculateMetrics({
     };
   });
 
+  const urgentWaitWarnings = waitTimes
+    ? waitTimes.filter((w) => w.urgentWarning).length
+    : 0;
+
   return {
     bookedCount: booked.length,
     rejectedCount: rejected.length,
     conflictRejections,
     offlineRejections,
+    weatherRejections,
     quotaSkipped,
     totalContactsRequested,
     urgentRequested,
     urgentBooked,
+    urgentWaitWarnings,
     priorityPointsBooked,
     totalMinutesBooked,
     totalCost,

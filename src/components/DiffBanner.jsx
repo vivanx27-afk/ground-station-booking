@@ -28,9 +28,15 @@ export default function DiffBanner({ lastEvent, diff, onDismiss }) {
         </button>
       </div>
 
+      {diff.story && (
+        <p className="change-story" style={{ marginBottom: diff.hasChanges ? '12px' : 0 }}>
+          {diff.story}
+        </p>
+      )}
+
       {!diff.hasChanges ? (
         <p className="muted" style={{ margin: 0 }}>
-          No bookings needed to move — the current schedule is still valid and optimal.
+          No bookings needed to move — the current schedule is still valid under the greedy priority rules.
         </p>
       ) : (
         <div className="diff-columns">

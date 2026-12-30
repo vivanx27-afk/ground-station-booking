@@ -5,6 +5,8 @@
  *   - optional selected pass from clicking the timeline
  */
 
+import { Lock, Unlock } from 'lucide-react';
+
 function formatUtc(isoString) {
   return new Date(isoString).toISOString().slice(11, 16) + ' UTC';
 }
@@ -17,7 +19,10 @@ export default function DecisionsTable({
   onClearSelection,
   strategy,
   onChangeStrategy,
+  lockedPassIds = [],
+  onToggleLock,
 }) {
+  const lockedSet = new Set(lockedPassIds);
   const filtered = schedule.decisions
     .filter((d) => {
       if (selectedPassId) return d.pass.id === selectedPassId;
@@ -63,7 +68,7 @@ export default function DecisionsTable({
           { key: 'BOOKED', label: `Booked (${schedule.booked.length})` },
           {
             key: 'ISSUES',
-            label: `Conflicts & Offline (${schedule.metrics.conflictRejections + schedule.metrics.offlineRejections})`,
+            label: `Conflicts, Weather & Offline (${schedule.metrics.conflictRejections + schedule.metrics.offlineRejections + (schedule.metrics.weatherRejections || 0)})`,
           },
           { key: 'REJECTED', label: `All Rejected (${schedule.rejected.length})` },
           { key: 'ALL', label: `All Passes (${schedule.decisions.length})` },
@@ -104,10 +109,13 @@ export default function DecisionsTable({
                 <th>Peak / Weather</th>
                 <th>Cost</th>
                 <th>Explanation / Next Free Pass</th>
+                <th>Override</th>
               </tr>
             </thead>
             <tbody>
-              {filtered.map((d) => (
+              {filtered.map((d) => {
+                const isLocked = lockedSet.has(d.pass.id);
+                return (
                 <tr
                   key={d.pass.id}
                   className={selectedPassId === d.pass.id ? 'row--selected' : ''}
@@ -117,12 +125,17 @@ export default function DecisionsTable({
                       className={`pill ${
                         d.status === 'booked'
                           ? 'pill--accent'
-                          : d.reasonCode === 'STATION_OFFLINE'
+                          : d.reasonCode === 'STATION_OFFLINE' ||
+                              d.reasonCode === 'WEATHER_RISK'
                             ? 'pill--offline'
                             : ''
                       }`}
                     >
-                      {d.status === 'booked' ? 'Booked' : d.reasonCode.replace('_', ' ')}
+                      {d.status === 'booked'
+                        ? isLocked
+                          ? 'Locked'
+                          : 'Booked'
+                        : d.reasonCode.replace('_', ' ')}
                     </span>
                   </td>
                   <td className="mono">
@@ -158,8 +171,26 @@ export default function DecisionsTable({
                       </div>
                     )}
                   </td>
+                  <td>
+                    {onToggleLock && (
+                      <button
+                        type="button"
+                        className={`chip icon-btn ${isLocked ? 'chip--active' : ''}`}
+                        onClick={() => onToggleLock(d.pass.id)}
+                        title={
+                          isLocked
+                            ? 'Unlock this booking'
+                            : 'Lock this booking by hand and rearrange others around it'
+                        }
+                      >
+                        {isLocked ? <Lock size={11} /> : <Unlock size={11} />}
+                        <span>{isLocked ? 'Unlock' : 'Lock'}</span>
+                      </button>
+                    )}
+                  </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>

@@ -12,6 +12,12 @@ import { useState } from 'react';
 export default function ControlsPanel({
   stations,
   satellites,
+  maxWeatherRisk = 80,
+  costWeight = 25,
+  lockedCount = 0,
+  onChangeMaxWeatherRisk,
+  onChangeCostWeight,
+  onClearLocks,
   onToggleStation,
   onChangeWeather,
   onAddUrgentRequest,
@@ -108,6 +114,70 @@ export default function ControlsPanel({
             </div>
           </div>
         ))}
+      </div>
+
+      {/* Policy Sliders: Weather Cutoff & Cost vs Coverage */}
+      <div className="policy-sliders">
+        <div className="policy-slider-card">
+          <div className="slider-row">
+            <label htmlFor="weather-cutoff">
+              Weather cutoff (reject above):{' '}
+              <strong className="mono accent-text">{maxWeatherRisk}%</strong>
+            </label>
+            <input
+              id="weather-cutoff"
+              type="range"
+              min="20"
+              max="100"
+              step="5"
+              value={maxWeatherRisk}
+              onChange={(e) => onChangeMaxWeatherRisk?.(Number(e.target.value))}
+            />
+          </div>
+        </div>
+
+        <div className="policy-slider-card">
+          <div className="slider-row">
+            <label htmlFor="cost-coverage">
+              Balance:{' '}
+              <strong className="mono accent-text">
+                {costWeight < 35
+                  ? `Coverage & Clear Sky (${costWeight}%)`
+                  : costWeight > 65
+                    ? `Lower Cost (${costWeight}%)`
+                    : `Balanced (${costWeight}%)`}
+              </strong>
+            </label>
+            <input
+              id="cost-coverage"
+              type="range"
+              min="0"
+              max="100"
+              step="5"
+              value={costWeight}
+              onChange={(e) => onChangeCostWeight?.(Number(e.target.value))}
+            />
+            <div className="slider-ends mono">
+              <span>Coverage</span>
+              <span>Lower Cost</span>
+            </div>
+          </div>
+        </div>
+
+        {lockedCount > 0 && (
+          <div className="policy-slider-card policy-slider-card--lock">
+            <div className="muted" style={{ fontSize: '12px' }}>
+              <strong className="accent-text mono">{lockedCount}</strong> locked override{lockedCount === 1 ? '' : 's'} active
+            </div>
+            <button
+              type="button"
+              className="btn btn--ghost btn--sm"
+              onClick={onClearLocks}
+            >
+              Clear Locks
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Urgent Request + File Uploads */}

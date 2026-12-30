@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import {
   motion,
   useScroll,
@@ -15,9 +15,11 @@ import {
   ChevronDown,
   Activity,
 } from 'lucide-react';
-import RealEarth3D from './RealEarth3D.jsx';
 import DecryptedText from './animations/DecryptedText.jsx';
 import SpotlightCard from './animations/SpotlightCard.jsx';
+
+// Lazy-load Three.js 3D Earth AFTER initial page paint so mobile loads fast.
+const RealEarth3D = lazy(() => import('./RealEarth3D.jsx'));
 
 /**
  * Premium Landing Page with:
@@ -163,18 +165,20 @@ export default function LandingPage({
          ================================================================= */}
       <section ref={heroStageRef} className="hero-stage">
         <div className="hero-sticky">
-          {/* Real WebGL 3D Earth with NASA Blue Marble + atmosphere + live orbits */}
+          {/* Real WebGL 3D Earth (lazy-loaded after initial paint) */}
           <motion.div
             className="hero-earth-backdrop"
             style={{ scale: earthScale, y: earthY }}
           >
-            <RealEarth3D
-              satellites={satellites}
-              stations={stations}
-              referenceTime={windowStart}
-              mode="hero"
-              scrollProgress={heroScrollValue}
-            />
+            <Suspense fallback={<div className="earth-placeholder" aria-hidden="true" />}>
+              <RealEarth3D
+                satellites={satellites}
+                stations={stations}
+                referenceTime={windowStart}
+                mode="hero"
+                scrollProgress={heroScrollValue}
+              />
+            </Suspense>
           </motion.div>
 
           {/* Foreground Hero Copy */}

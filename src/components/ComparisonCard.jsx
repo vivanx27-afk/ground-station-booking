@@ -63,7 +63,7 @@ export default function ComparisonCard({ comparison }) {
         <div>
           <h2>Priority vs First-Come-First-Served</h2>
           <p className="muted" style={{ margin: '2px 0 0' }}>
-            Both run on the exact same passes and 5-minute gap rule.
+            Greedy round-robin heuristic (fast &amp; explainable, not a global ILP solver) vs FCFS — same passes &amp; 5-minute gap.
           </p>
         </div>
       </div>

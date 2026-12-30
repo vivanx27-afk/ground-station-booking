@@ -338,3 +338,173 @@ test('Integration: real sample JSON passes produce valid conflict-free schedules
   assert.equal(priority.booked.length + priority.rejected.length, passes.length);
   assert.equal(fcfs.booked.length + fcfs.rejected.length, passes.length);
 });
+
+test('Weather cutoff rejects passes above maxWeatherRisk (default 80%)', () => {
+  const stormy = makePass({
+    sat: 'SAT-A',
+    station: 'Stormy',
+    startMin: 0,
+    endMin: 10,
+    priority: 3,
+    weatherRisk: 90,
+  });
+  const clear = makePass({
+    sat: 'SAT-A',
+    station: 'Clear',
+    startMin: 40,
+    endMin: 50,
+    priority: 3,
+    weatherRisk: 30,
+  });
+
+  const result = schedulePriority([stormy, clear], { maxWeatherRisk: 80 });
+  assert.equal(result.booked.length, 1);
+  assert.equal(result.booked[0].stationName, 'Clear');
+
+  const rejected = result.rejected.find((r) => r.pass.id === stormy.id);
+  assert.equal(rejected.reasonCode, 'WEATHER_RISK');
+  assert.equal(rejected.nextFreePass.stationName, 'Clear');
+});
+
+test('Round-robin fairness gives each equal-priority satellite 1 contact first', () => {
+  // SAT-A has two slightly better passes at the exact same slots as SAT-B.
+  // Without round-robin, SAT-A would grab both; with round-robin, BOTH get 1!
+  const a1 = makePass({
+    sat: 'SAT-A',
+    station: 'ST-1',
+    startMin: 0,
+    endMin: 10,
+    priority: 2,
+    contactsNeeded: 2,
+    weatherRisk: 10,
+  });
+  const b1 = makePass({
+    sat: 'SAT-B',
+    station: 'ST-1',
+    startMin: 1,
+    endMin: 11,
+    priority: 2,
+    contactsNeeded: 2,
+    weatherRisk: 12,
+  });
+  const a2 = makePass({
+    sat: 'SAT-A',
+    station: 'ST-1',
+    startMin: 30,
+    endMin: 40,
+    priority: 2,
+    contactsNeeded: 2,
+    weatherRisk: 10,
+  });
+  const b2 = makePass({
+    sat: 'SAT-B',
+    station: 'ST-1',
+    startMin: 31,
+    endMin: 41,
+    priority: 2,
+    contactsNeeded: 2,
+    weatherRisk: 12,
+  });
+
+  const result = schedulePriority([a1, b1, a2, b2]);
+  const aBooked = result.booked.filter((b) => b.satelliteName === 'SAT-A').length;
+  const bBooked = result.booked.filter((b) => b.satelliteName === 'SAT-B').length;
+  assert.equal(aBooked, 1);
+  assert.equal(bBooked, 1);
+});
+
+test('Operator override locks a booking and rearranges others around it', () => {
+  const low = makePass({
+    sat: 'SAT-LOW',
+    station: 'Svalbard',
+    startMin: 0,
+    endMin: 10,
+    priority: 1,
+  });
+  const urgent = makePass({
+    sat: 'SAT-URGENT',
+    station: 'Svalbard',
+    startMin: 2,
+    endMin: 12,
+    priority: 3,
+  });
+  const urgentBackup = makePass({
+    sat: 'SAT-URGENT',
+    station: 'Bengaluru',
+    startMin: 40,
+    endMin: 50,
+    priority: 3,
+  });
+
+  const result = schedulePriority([low, urgent, urgentBackup], {
+    lockedPassIds: [low.id],
+  });
+
+  assert.ok(result.booked.some((b) => b.id === low.id), 'Locked pass must stay booked');
+  assert.ok(
+    result.booked.some((b) => b.id === urgentBackup.id),
+    'Urgent pass should shift to backup station around the locked booking'
+  );
+});
+
+test('Cost vs Coverage slider switches between cheaper and clearer stations', () => {
+  const cheapRisky = makePass({
+    sat: 'SAT-A',
+    station: 'Cheap',
+    startMin: 0,
+    endMin: 10,
+    priority: 2,
+    pricePerMin: 5,
+    weatherRisk: 60,
+    peakElevation: 20,
+  });
+  const priceyClear = makePass({
+    sat: 'SAT-A',
+    station: 'Clear',
+    startMin: 30,
+    endMin: 40,
+    priority: 2,
+    pricePerMin: 30,
+    weatherRisk: 5,
+    peakElevation: 80,
+  });
+
+  const coverageMode = schedulePriority([cheapRisky, priceyClear], { costWeight: 0 });
+  const costMode = schedulePriority([cheapRisky, priceyClear], { costWeight: 100 });
+
+  assert.equal(coverageMode.booked[0].stationName, 'Clear');
+  assert.equal(costMode.booked[0].stationName, 'Cheap');
+});
+
+test('What-If simulation, stress test, wait times, and change story work without mutating base', async () => {
+  const { simulateWhatIfOutage, runStationStressTest } = await import(
+    '../src/lib/scheduler.js'
+  );
+
+  const p1 = makePass({ sat: 'SAT-A', station: 'Svalbard', startMin: 10, endMin: 20, priority: 3, weatherRisk: 10 });
+  const p2 = makePass({ sat: 'SAT-A', station: 'Bengaluru', startMin: 500, endMin: 510, priority: 3, weatherRisk: 20 });
+
+  const stations = [
+    { name: 'Svalbard', online: true, weatherRisk: 10, pricePerMin: 20 },
+    { name: 'Bengaluru', online: true, weatherRisk: 20, pricePerMin: 18 },
+  ];
+
+  const base = schedulePriority([p1, p2], { stations, windowStartMs: BASE });
+  assert.equal(base.booked[0].stationName, 'Svalbard');
+
+  const whatIf = simulateWhatIfOutage([p1, p2], base, { stations, windowStartMs: BASE }, {
+    stationName: 'Svalbard',
+    fromTimeMs: BASE,
+  });
+  assert.equal(whatIf.savedCount, 1);
+  assert.equal(whatIf.lostCount, 0);
+  assert.ok(whatIf.diff.story.includes('SAT-A'));
+  assert.equal(base.booked[0].stationName, 'Svalbard', 'Base schedule must remain untouched');
+
+  // Urgent wait warning fires because SAT-A now waits > 6 hours (500 min) for its first contact
+  assert.equal(whatIf.simulated.waitTimes[0].urgentWarning, true);
+
+  const stress = runStationStressTest([p1, p2], base, { stations, windowStartMs: BASE });
+  assert.equal(stress.length, 2);
+  assert.equal(stress[0].name, 'Svalbard');
+});

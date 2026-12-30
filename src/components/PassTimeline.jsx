@@ -16,12 +16,17 @@ export default function PassTimeline({
   stations,
   schedule,
   windowStart,
+  activeTimeMs,
   durationHours = 24,
   onSelectDecision,
 }) {
   const startMs = windowStart.getTime();
   const totalMs = durationHours * 60 * 60 * 1000;
   const ticks = [0, 6, 12, 18, 24];
+  const playheadPct =
+    activeTimeMs !== undefined
+      ? Math.max(0, Math.min(100, ((activeTimeMs - startMs) / totalMs) * 100))
+      : null;
 
   return (
     <section className="panel">
@@ -82,6 +87,13 @@ export default function PassTimeline({
                 <div
                   className={`timeline-track ${!station.online ? 'timeline-track--offline' : ''}`}
                 >
+                  {playheadPct !== null && (
+                    <span
+                      className="timeline-playhead"
+                      style={{ left: `${playheadPct}%` }}
+                      aria-hidden="true"
+                    />
+                  )}
                   {stationDecisions.map((decision) => {
                     const leftPct = Math.max(
                       0,

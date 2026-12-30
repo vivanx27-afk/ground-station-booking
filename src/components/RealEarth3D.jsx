@@ -2,14 +2,19 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { Sun, Moon, Play, Pause } from 'lucide-react';
-import { computeSatelliteTracks } from '../lib/orbitTracks.js';
+import * as satellite from 'satellite.js';
+import {
+  computeSatelliteTracks,
+  getSubSatellitePoint,
+  getSubSolarPoint,
+} from '../lib/orbitTracks.js';
 import GlobeCanvas from './GlobeCanvas.jsx';
 
 const EARTH_RADIUS = 1.0;
 
 /**
- * Convert geographic latitude / longitude (degrees) + altitude ratio into
- * Three.js (x, y, z) coordinates aligned with Three's SphereGeometry UV mapping.
+ * Convert geographic latitude / longitude (degrees) + radius into Three.js
+ * (x, y, z) coordinates aligned with SphereGeometry UV mapping.
  */
 function latLonToVector3(latDeg, lonDeg, radius = EARTH_RADIUS) {
   const phi = (90 - latDeg) * (Math.PI / 180);
@@ -22,8 +27,74 @@ function latLonToVector3(latDeg, lonDeg, radius = EARTH_RADIUS) {
 }
 
 /**
- * Custom GLSL Fresnel shader for Earth's outer atmospheric cyan rim glow.
+ * Custom GLSL Day/Night Earth Shader:
+ * Blends NASA Blue Marble on the sunlit hemisphere with warm glowing City
+ * Night Lights on the dark side across a soft twilight terminator line driven
+ * by the REAL UTC sun direction!
  */
+function createEarthDayNightMaterial(dayTex, nightTex, waterTex, sunDir) {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      dayTexture: { value: dayTex },
+      nightTexture: { value: nightTex },
+      waterTexture: { value: waterTex },
+      sunDirection: { value: sunDir.clone().normalize() },
+      forceNight: { value: 0.0 },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      varying vec3 vWorldNormal;
+      varying vec3 vNormalObj;
+      varying vec3 vViewPos;
+      void main() {
+        vUv = uv;
+        vNormalObj = normalize(normal);
+        vec4 worldPos = modelMatrix * vec4(position, 1.0);
+        vWorldNormal = normalize(mat3(modelMatrix) * normal);
+        vec4 mvPos = viewMatrix * worldPos;
+        vViewPos = -mvPos.xyz;
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: `
+      uniform sampler2D dayTexture;
+      uniform sampler2D nightTexture;
+      uniform sampler2D waterTexture;
+      uniform vec3 sunDirection;
+      uniform float forceNight;
+      varying vec2 vUv;
+      varying vec3 vNormalObj;
+      varying vec3 vViewPos;
+
+      void main() {
+        vec3 dayColor = texture2D(dayTexture, vUv).rgb;
+        vec3 nightColor = texture2D(nightTexture, vUv).rgb;
+        float water = texture2D(waterTexture, vUv).r;
+
+        // Real sunlight angle on Earth's surface (object space matches lat/lon).
+        float ndl = dot(normalize(vNormalObj), normalize(sunDirection));
+        float dayMix = smoothstep(-0.14, 0.22, ndl);
+        if (forceNight > 0.5) {
+          dayMix = 0.08;
+        }
+
+        // Subtle cyan-tinted ocean sheen on sunlit hemisphere.
+        vec3 litDay = dayColor * (0.35 + 0.9 * max(ndl, 0.0));
+        litDay += vec3(0.03, 0.14, 0.20) * water * max(ndl, 0.0);
+
+        // Warm city lights boosted cleanly on the dark side.
+        vec3 litNight = nightColor * 1.45 + dayColor * 0.07;
+
+        // Faint twilight cyan scatter along the day/night terminator.
+        float twilight = exp(-pow(ndl * 6.0, 2.0)) * (1.0 - forceNight);
+        vec3 color = mix(litNight, litDay, dayMix) + vec3(0.04, 0.24, 0.30) * twilight * 0.45;
+
+        gl_FragColor = vec4(color, 1.0);
+      }
+    `,
+  });
+}
+
 function createAtmosphereMaterial(intensity = 0.72) {
   return new THREE.ShaderMaterial({
     uniforms: {
@@ -58,9 +129,6 @@ function createAtmosphereMaterial(intensity = 0.72) {
   });
 }
 
-/**
- * Outer back-side soft corona halo behind the Earth limb.
- */
 function createOuterHaloMaterial() {
   return new THREE.ShaderMaterial({
     uniforms: {
@@ -94,60 +162,107 @@ function createOuterHaloMaterial() {
 }
 
 /**
- * Photorealistic WebGL 3D Earth powered by Three.js & NASA Blue Marble textures
- * stored locally in /public/textures/ (works 100% offline & on Vercel).
- *
+ * Upgraded Photorealistic WebGL 3D Earth (Three.js + local NASA textures).
  * Features:
- *   - Real Earth Blue Marble texture + Night Lights toggle
- *   - Topography bump map + specular ocean map
- *   - Custom GLSL Fresnel atmospheric cyan glow
- *   - Elevated 3D satellite orbit paths & animated glowing satellites from satellite.js
- *   - Pulsing 3D ground station beacons (cyan = online, coral = offline)
- *   - Drag-to-rotate with silky OrbitControls inertia
+ *   - Real-time UTC Day & Night terminator shader (Blue Marble + Night Lights)
+ *   - Next-90-min ground tracks shaded SOLID cyan when visible by any online station
+ *   - Clickable 3D satellites (Satellite Inspector) AND ground stations (Sky Radar)
+ *   - Red expanding outage ripple when a station goes offline
+ *   - Active booked station-to-satellite link beams synced to 24h Schedule Replay
  *   - Graceful fallback to 2D GlobeCanvas if WebGL is unavailable
  */
 export default function RealEarth3D({
   satellites = [],
   stations = [],
+  bookedPasses = [],
   referenceTime,
+  activeTimeMs,
   mode = 'dashboard', // 'hero' | 'dashboard'
-  scrollProgress = 0, // 0..1 from LandingPage scroll animation
+  scrollProgress = 0,
   selectedSatelliteName = null,
+  selectedStationName = null,
   onSelectSatellite,
+  onSelectStation,
+  outageRippleEvent = null, // { stationName, id }
+  rebookedHighlightIds = [],
 }) {
   const isHero = mode === 'hero';
   const mountRef = useRef(null);
   const sceneRefs = useRef(null);
   const pointerDownRef = useRef({ x: 0, y: 0 });
+  const rippleStateRef = useRef({ active: false, startTime: 0, stationName: null, lastId: null });
+  const linkDrawStartRef = useRef(0);
 
   const [webglFailed, setWebglFailed] = useState(false);
   const [autoSpin, setAutoSpin] = useState(isHero);
   const [nightMode, setNightMode] = useState(false);
-  const [hoveredSat, setHoveredSat] = useState(null);
+  const [hoveredLabel, setHoveredLabel] = useState(null);
 
-  // Ref mirrors so the rAF loop & pointer handlers always read latest state.
+  const effectiveTimeMs = activeTimeMs ?? (referenceTime ? referenceTime.getTime() : Date.now());
+
+  // Refs read directly inside rAF loop so nothing rebuilds on every tick.
   const autoSpinRef = useRef(autoSpin);
   const scrollRef = useRef(scrollProgress);
   const onSelectSatRef = useRef(onSelectSatellite);
+  const onSelectStaRef = useRef(onSelectStation);
   const selectedSatRef = useRef(selectedSatelliteName);
-  useEffect(() => {
-    autoSpinRef.current = autoSpin;
-  }, [autoSpin]);
-  useEffect(() => {
-    scrollRef.current = scrollProgress;
-  }, [scrollProgress]);
-  useEffect(() => {
-    onSelectSatRef.current = onSelectSatellite;
-  }, [onSelectSatellite]);
-  useEffect(() => {
-    selectedSatRef.current = selectedSatelliteName;
-  }, [selectedSatelliteName]);
+  const effectiveTimeRef = useRef(effectiveTimeMs);
+  const bookedRef = useRef(bookedPasses);
+  const stationsRef = useRef(stations);
+  const satellitesRef = useRef(satellites);
+  const rebookedSetRef = useRef(new Set(rebookedHighlightIds));
 
-  // Compute satellite ground tracks whenever satellites or referenceTime change.
+  useEffect(() => { autoSpinRef.current = autoSpin; }, [autoSpin]);
+  useEffect(() => { scrollRef.current = scrollProgress; }, [scrollProgress]);
+  useEffect(() => { onSelectSatRef.current = onSelectSatellite; }, [onSelectSatellite]);
+  useEffect(() => { onSelectStaRef.current = onSelectStation; }, [onSelectStation]);
+  useEffect(() => { selectedSatRef.current = selectedSatelliteName; }, [selectedSatelliteName]);
+  useEffect(() => { effectiveTimeRef.current = effectiveTimeMs; }, [effectiveTimeMs]);
+  useEffect(() => { bookedRef.current = bookedPasses; }, [bookedPasses]);
+  useEffect(() => { stationsRef.current = stations; }, [stations]);
+  useEffect(() => { satellitesRef.current = satellites; }, [satellites]);
+  useEffect(() => {
+    rebookedSetRef.current = new Set(rebookedHighlightIds);
+    linkDrawStartRef.current = performance.now();
+  }, [rebookedHighlightIds]);
+
+  // Trigger a fresh red outage ripple whenever a station fails.
+  useEffect(() => {
+    if (outageRippleEvent && outageRippleEvent.id !== rippleStateRef.current.lastId) {
+      rippleStateRef.current = {
+        active: true,
+        startTime: performance.now(),
+        stationName: outageRippleEvent.stationName,
+        lastId: outageRippleEvent.id,
+      };
+    }
+  }, [outageRippleEvent]);
+
+  // Build satrec lookup once per satellites change (fast position updates during replay).
+  const satrecMap = useMemo(() => {
+    const map = new Map();
+    for (const sat of satellites) {
+      const satrec = satellite.twoline2satrec(sat.tleLine1, sat.tleLine2);
+      if (satrec && !satrec.error) {
+        map.set(sat.name, { satrec, priority: sat.priority });
+      }
+    }
+    return map;
+  }, [satellites]);
+  const satrecMapRef = useRef(satrecMap);
+  useEffect(() => { satrecMapRef.current = satrecMap; }, [satrecMap]);
+
+  // Compute next-90-min visibility-shaded ground tracks (recomputed when window/station status changes).
   const tracks = useMemo(() => {
     if (!satellites.length) return [];
-    return computeSatelliteTracks(satellites, referenceTime || new Date(), 98, 2);
-  }, [satellites, referenceTime]);
+    return computeSatelliteTracks(
+      satellites,
+      referenceTime || new Date(),
+      90,
+      2,
+      stations
+    );
+  }, [satellites, referenceTime, stations]);
 
   // Initialize Three.js WebGL scene once.
   useEffect(() => {
@@ -178,7 +293,6 @@ export default function RealEarth3D({
     container.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
-
     const camera = new THREE.PerspectiveCamera(40, width / height, 0.1, 100);
     camera.position.set(0, 0.55, isHero ? 3.15 : 2.95);
 
@@ -191,61 +305,47 @@ export default function RealEarth3D({
     controls.maxDistance = 4.5;
     controls.rotateSpeed = 0.6;
 
-    // Cinematic lighting
-    const ambient = new THREE.AmbientLight('#8fb8d8', isHero ? 0.85 : 1.05);
-    scene.add(ambient);
-
-    const sunLight = new THREE.DirectionalLight('#f8fdff', 2.4);
-    sunLight.position.set(4.5, 2.2, 4.0);
-    scene.add(sunLight);
-
-    const cyanRimLight = new THREE.DirectionalLight('#22d3ee', 1.1);
-    cyanRimLight.position.set(-4.0, -1.0, -2.5);
-    scene.add(cyanRimLight);
-
-    // Master globe group so Earth, stations, and orbits rotate together seamlessly.
     const globeGroup = new THREE.Group();
-    // Tilt slightly to show India, Europe, and Africa on load.
     globeGroup.rotation.y = -2.2;
     globeGroup.rotation.x = 0.25;
     scene.add(globeGroup);
 
-    // Load local real NASA textures (bundled in public/textures/).
     const loader = new THREE.TextureLoader();
     const dayTex = loader.load('/textures/earth-blue-marble.jpg');
     const nightTex = loader.load('/textures/earth-night.jpg');
-    const bumpTex = loader.load('/textures/earth-topology.png');
     const waterTex = loader.load('/textures/earth-water.png');
     dayTex.colorSpace = THREE.SRGBColorSpace;
     nightTex.colorSpace = THREE.SRGBColorSpace;
 
-    // Main Earth sphere
-    const earthGeo = new THREE.SphereGeometry(EARTH_RADIUS, 64, 64);
-    const earthMat = new THREE.MeshPhongMaterial({
-      map: dayTex,
-      bumpMap: bumpTex,
-      bumpScale: 0.028,
-      specularMap: waterTex,
-      specular: new THREE.Color('#2d5a7a'),
-      shininess: 22,
-      emissive: new THREE.Color('#0c2838'),
-      emissiveMap: nightTex,
-      emissiveIntensity: 0.55,
-    });
-    const earthMesh = new THREE.Mesh(earthGeo, earthMat);
-    globeGroup.add(earthMesh);
+    const initSun = getSubSolarPoint(new Date(effectiveTimeRef.current));
+    const initSunVec = latLonToVector3(initSun.lat, initSun.lon, 1);
 
-    // Inner Fresnel cyan atmosphere hug
+    const earthGeo = new THREE.SphereGeometry(EARTH_RADIUS, 64, 64);
+    const earthMat = createEarthDayNightMaterial(dayTex, nightTex, waterTex, initSunVec);
+    globeGroup.add(new THREE.Mesh(earthGeo, earthMat));
+
     const atmoGeo = new THREE.SphereGeometry(EARTH_RADIUS * 1.018, 48, 48);
     const atmoMat = createAtmosphereMaterial(isHero ? 0.78 : 0.62);
     globeGroup.add(new THREE.Mesh(atmoGeo, atmoMat));
 
-    // Outer soft halo bloom
     const haloGeo = new THREE.SphereGeometry(EARTH_RADIUS * 1.19, 48, 48);
     const haloMat = createOuterHaloMaterial();
     globeGroup.add(new THREE.Mesh(haloGeo, haloMat));
 
-    // Subtle 3D starfield background (hero only so dashboard stays crisp)
+    // Red outage shockwave ripple mesh (hidden until an outage happens).
+    const rippleGeo = new THREE.RingGeometry(0.03, 0.048, 48);
+    const rippleMat = new THREE.MeshBasicMaterial({
+      color: '#f87171',
+      transparent: true,
+      opacity: 0,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const rippleMesh = new THREE.Mesh(rippleGeo, rippleMat);
+    rippleMesh.visible = false;
+    globeGroup.add(rippleMesh);
+
+    // Subtle 3D starfield dome on hero
     let starPoints = null;
     if (isHero) {
       const starCount = 900;
@@ -260,28 +360,31 @@ export default function RealEarth3D({
       }
       const starGeo = new THREE.BufferGeometry();
       starGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-      const starMat = new THREE.PointsMaterial({
-        color: '#dbeafe',
-        size: 0.06,
-        transparent: true,
-        opacity: 0.75,
-        depthWrite: false,
-      });
-      starPoints = new THREE.Points(starGeo, starMat);
+      starPoints = new THREE.Points(
+        starGeo,
+        new THREE.PointsMaterial({
+          color: '#dbeafe',
+          size: 0.06,
+          transparent: true,
+          opacity: 0.72,
+          depthWrite: false,
+        })
+      );
       scene.add(starPoints);
     }
 
-    // Dynamic overlay groups for stations & satellite orbits
     const stationsGroup = new THREE.Group();
     const orbitsGroup = new THREE.Group();
+    const linksGroup = new THREE.Group();
     globeGroup.add(stationsGroup);
     globeGroup.add(orbitsGroup);
+    globeGroup.add(linksGroup);
 
-    // Raycaster for clicking & hovering moving 3D satellites
+    // Raycaster for clicking & hovering both satellites and ground stations.
     const raycaster = new THREE.Raycaster();
     const pointerNdc = new THREE.Vector2();
 
-    function getHitSatelliteName(clientX, clientY) {
+    function getHit(clientX, clientY) {
       const refs = sceneRefs.current;
       if (!refs || refs.hitTargets.length === 0) return null;
       const rect = renderer.domElement.getBoundingClientRect();
@@ -289,7 +392,7 @@ export default function RealEarth3D({
       pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointerNdc, camera);
       const hits = raycaster.intersectObjects(refs.hitTargets, false);
-      return hits.length > 0 ? hits[0].object.userData.satelliteName : null;
+      return hits.length > 0 ? hits[0].object.userData : null;
     }
 
     function handlePointerDown(e) {
@@ -298,9 +401,17 @@ export default function RealEarth3D({
 
     function handlePointerMove(e) {
       if (isHero) return;
-      const hitName = getHitSatelliteName(e.clientX, e.clientY);
-      setHoveredSat(hitName);
-      renderer.domElement.style.cursor = hitName ? 'pointer' : 'grab';
+      const hit = getHit(e.clientX, e.clientY);
+      if (hit?.satelliteName) {
+        setHoveredLabel(`Click satellite: ${hit.satelliteName}`);
+        renderer.domElement.style.cursor = 'pointer';
+      } else if (hit?.stationName) {
+        setHoveredLabel(`Click station radar: ${hit.stationName}`);
+        renderer.domElement.style.cursor = 'pointer';
+      } else {
+        setHoveredLabel(null);
+        renderer.domElement.style.cursor = 'grab';
+      }
     }
 
     function handlePointerUp(e) {
@@ -309,10 +420,12 @@ export default function RealEarth3D({
         e.clientX - pointerDownRef.current.x,
         e.clientY - pointerDownRef.current.y
       );
-      if (moved > 6) return; // user was dragging the globe, not clicking
-      const hitName = getHitSatelliteName(e.clientX, e.clientY);
-      if (hitName && onSelectSatRef.current) {
-        onSelectSatRef.current(hitName);
+      if (moved > 6) return;
+      const hit = getHit(e.clientX, e.clientY);
+      if (hit?.satelliteName && onSelectSatRef.current) {
+        onSelectSatRef.current(hit.satelliteName);
+      } else if (hit?.stationName && onSelectStaRef.current) {
+        onSelectStaRef.current(hit.stationName);
       }
     }
 
@@ -322,7 +435,6 @@ export default function RealEarth3D({
       renderer.domElement.addEventListener('pointerup', handlePointerUp);
     }
 
-    // Save references for updates & animation
     sceneRefs.current = {
       renderer,
       scene,
@@ -331,17 +443,14 @@ export default function RealEarth3D({
       globeGroup,
       stationsGroup,
       orbitsGroup,
+      linksGroup,
       earthMat,
-      dayTex,
-      nightTex,
-      ambient,
-      sunLight,
+      rippleMesh,
       pulseRings: [],
       movingSats: [],
       hitTargets: [],
     };
 
-    // Handle container resize cleanly
     const resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
         const w = entry.contentRect.width;
@@ -355,7 +464,6 @@ export default function RealEarth3D({
     });
     resizeObserver.observe(container);
 
-    // Animation loop
     let rafId;
     const clock = new THREE.Clock();
 
@@ -363,48 +471,117 @@ export default function RealEarth3D({
       rafId = requestAnimationFrame(animate);
       const dt = Math.min(clock.getDelta(), 0.05);
       const elapsed = clock.getElapsedTime();
-
       const refs = sceneRefs.current;
       if (!refs) return;
 
-      // Scroll-linked subtle tilt + zoom on the landing page hero
+      // Update real-time Day/Night terminator sun direction from active/replay UTC time.
+      const nowDate = new Date(effectiveTimeRef.current);
+      const solar = getSubSolarPoint(nowDate);
+      refs.earthMat.uniforms.sunDirection.value.copy(
+        latLonToVector3(solar.lat, solar.lon, 1).normalize()
+      );
+
       if (isHero) {
         const s = scrollRef.current;
-        const targetZ = 3.15 - s * 0.65;
-        camera.position.z += (targetZ - camera.position.z) * 0.08;
+        camera.position.z += (3.15 - s * 0.65 - camera.position.z) * 0.08;
         globeGroup.rotation.x = 0.25 + s * 0.28;
       }
 
       if (autoSpinRef.current) {
-        globeGroup.rotation.y += dt * (isHero ? 0.14 : 0.09);
+        globeGroup.rotation.y += dt * (isHero ? 0.14 : 0.08);
       }
 
       if (starPoints) {
         starPoints.rotation.y += dt * 0.012;
       }
 
-      // Pulse online station rings
+      // Pulse online station rings.
       for (let i = 0; i < refs.pulseRings.length; i++) {
         const ring = refs.pulseRings[i];
         const phase = (elapsed * 0.75 + i * 0.27) % 1;
         const scale = 1 + phase * 2.2;
         ring.scale.set(scale, scale, 1);
-        ring.material.opacity = (1 - phase) * 0.75;
+        ring.material.opacity = (1 - phase) * 0.72;
       }
 
-      // Glide satellites smoothly along their real 3D orbit paths
-      for (const item of refs.movingSats) {
-        item.progress = (item.progress + dt * item.speed) % 1;
-        const pos = item.curve.getPointAt(item.progress);
-        item.group.position.copy(pos);
+      // Outage red shockwave ripple animation (spreads for 2.2s after a failure).
+      if (rippleStateRef.current.active) {
+        const age = (performance.now() - rippleStateRef.current.startTime) / 2200;
+        if (age >= 1) {
+          rippleStateRef.current.active = false;
+          refs.rippleMesh.visible = false;
+        } else {
+          const st = stationsRef.current.find(
+            (s) => s.name === rippleStateRef.current.stationName
+          );
+          if (st) {
+            const normal = latLonToVector3(st.lat, st.lon, 1).normalize();
+            refs.rippleMesh.position.copy(
+              normal.clone().multiplyScalar(EARTH_RADIUS * 1.015)
+            );
+            refs.rippleMesh.lookAt(normal.clone().multiplyScalar(2));
+            const s = 1 + age * 11;
+            refs.rippleMesh.scale.set(s, s, 1);
+            refs.rippleMesh.material.opacity = (1 - age) * 0.9;
+            refs.rippleMesh.visible = true;
+          }
+        }
+      }
 
-        // Gentle pulsing halo around the currently selected satellite
+      // Position satellites using exact satellite.js coordinates at activeTimeMs.
+      const satPositions = new Map();
+      const map = satrecMapRef.current;
+      for (const item of refs.movingSats) {
+        const entry = map.get(item.name);
+        if (entry) {
+          const pt = getSubSatellitePoint(entry.satrec, nowDate);
+          if (pt) {
+            const pos = latLonToVector3(pt.lat, pt.lon, EARTH_RADIUS * item.altRatio);
+            item.group.position.copy(pos);
+            satPositions.set(item.name, pos);
+          }
+        }
         if (item.halo) {
           const isSel = selectedSatRef.current === item.name;
           item.halo.visible = isSel;
           if (isSel) {
             const p = 1 + Math.sin(elapsed * 5) * 0.25;
             item.halo.scale.set(p, p, p);
+          }
+        }
+      }
+
+      // Draw active booked link beams (station -> satellite) in sync with replay time.
+      while (refs.linksGroup.children.length > 0) {
+        const c = refs.linksGroup.children.pop();
+        if (c.geometry) c.geometry.dispose();
+        if (c.material) c.material.dispose();
+      }
+      const nowMs = effectiveTimeRef.current;
+      const drawAge = Math.min(1, (performance.now() - linkDrawStartRef.current) / 900);
+      let activeIdx = 0;
+
+      for (const b of bookedRef.current) {
+        if (nowMs >= b.startMs && nowMs <= b.endMs) {
+          const st = stationsRef.current.find((s) => s.name === b.stationName);
+          const satPos = satPositions.get(b.satelliteName);
+          if (st && satPos) {
+            const stPos = latLonToVector3(st.lat, st.lon, EARTH_RADIUS * 1.006);
+            // Newly rebooked links animate drawing outward one by one.
+            const isNew = rebookedSetRef.current.has(b.id);
+            const frac = isNew
+              ? Math.max(0, Math.min(1, drawAge * 1.6 - activeIdx * 0.15))
+              : 1;
+            const targetPos = stPos.clone().lerp(satPos, frac);
+
+            const beamGeo = new THREE.BufferGeometry().setFromPoints([stPos, targetPos]);
+            const beamMat = new THREE.LineBasicMaterial({
+              color: isNew ? '#a5f3fc' : '#22d3ee',
+              transparent: true,
+              opacity: isNew ? 0.98 : 0.85,
+            });
+            refs.linksGroup.add(new THREE.Line(beamGeo, beamMat));
+            activeIdx++;
           }
         }
       }
@@ -430,189 +607,213 @@ export default function RealEarth3D({
       atmoMat.dispose();
       haloGeo.dispose();
       haloMat.dispose();
+      rippleGeo.dispose();
+      rippleMat.dispose();
       dayTex.dispose();
       nightTex.dispose();
-      bumpTex.dispose();
       waterTex.dispose();
       renderer.dispose();
       sceneRefs.current = null;
     };
   }, [isHero]);
 
-  // Swap Day (Blue Marble) vs Night Lights textures live
+  // Toggle Day/Night shader mode.
   useEffect(() => {
     const refs = sceneRefs.current;
     if (!refs) return;
-    if (nightMode) {
-      refs.earthMat.map = refs.nightTex;
-      refs.earthMat.emissiveIntensity = 1.1;
-      refs.ambient.intensity = 0.38;
-      refs.sunLight.intensity = 0.75;
-    } else {
-      refs.earthMat.map = refs.dayTex;
-      refs.earthMat.emissiveIntensity = 0.52;
-      refs.ambient.intensity = isHero ? 0.85 : 1.05;
-      refs.sunLight.intensity = 2.4;
-    }
-    refs.earthMat.needsUpdate = true;
-  }, [nightMode, isHero]);
+    refs.earthMat.uniforms.forceNight.value = nightMode ? 1.0 : 0.0;
+  }, [nightMode]);
 
-  // Rebuild 3D ground station markers whenever stations change
+  // Rebuild clickable 3D ground station markers.
   useEffect(() => {
     const refs = sceneRefs.current;
     if (!refs) return;
 
     while (refs.stationsGroup.children.length > 0) {
       const child = refs.stationsGroup.children.pop();
-      if (child.geometry) child.geometry.dispose();
-      if (child.material) child.material.dispose();
+      child.traverse?.((n) => {
+        if (n.geometry) n.geometry.dispose();
+        if (n.material) n.material.dispose();
+      });
     }
     refs.pulseRings = [];
+    // Clear old station hit targets while preserving satellite hit targets.
+    refs.hitTargets = refs.hitTargets.filter((h) => h.userData.satelliteName);
 
     const dotGeo = new THREE.SphereGeometry(0.022, 16, 16);
     const beamGeo = new THREE.CylinderGeometry(0.004, 0.008, 0.09, 8);
     const ringGeo = new THREE.RingGeometry(0.028, 0.036, 28);
+    const hitGeo = new THREE.SphereGeometry(0.075, 8, 8);
 
     stations.forEach((st) => {
+      const stGroup = new THREE.Group();
       const pos = latLonToVector3(st.lat, st.lon, EARTH_RADIUS * 1.005);
-      const color = st.online ? '#22d3ee' : '#f08080';
+      const isSelected = selectedStationName === st.name;
+      const color = st.online ? (isSelected ? '#a5f3fc' : '#22d3ee') : '#f08080';
 
-      const dotMat = new THREE.MeshBasicMaterial({ color });
-      const dot = new THREE.Mesh(dotGeo, dotMat);
+      const dot = new THREE.Mesh(dotGeo, new THREE.MeshBasicMaterial({ color }));
       dot.position.copy(pos);
-      refs.stationsGroup.add(dot);
+      stGroup.add(dot);
 
-      // Vertical beacon needle pointing outward from Earth surface
-      const beamMat = new THREE.MeshBasicMaterial({
-        color,
-        transparent: true,
-        opacity: st.online ? 0.82 : 0.45,
-      });
-      const beam = new THREE.Mesh(beamGeo, beamMat);
       const normal = pos.clone().normalize();
+      const beam = new THREE.Mesh(
+        beamGeo,
+        new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: st.online ? 0.85 : 0.45,
+        })
+      );
       beam.position.copy(normal.clone().multiplyScalar(EARTH_RADIUS + 0.045));
       beam.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), normal);
-      refs.stationsGroup.add(beam);
+      stGroup.add(beam);
 
-      // Expanding pulse ring for online stations
       if (st.online) {
-        const ringMat = new THREE.MeshBasicMaterial({
-          color: '#22d3ee',
-          transparent: true,
-          opacity: 0.7,
-          side: THREE.DoubleSide,
-          depthWrite: false,
-        });
-        const ring = new THREE.Mesh(ringGeo, ringMat);
+        const ring = new THREE.Mesh(
+          ringGeo,
+          new THREE.MeshBasicMaterial({
+            color: isSelected ? '#a5f3fc' : '#22d3ee',
+            transparent: true,
+            opacity: 0.7,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+          })
+        );
         ring.position.copy(normal.clone().multiplyScalar(EARTH_RADIUS * 1.012));
         ring.lookAt(normal.clone().multiplyScalar(2));
-        refs.stationsGroup.add(ring);
+        stGroup.add(ring);
         refs.pulseRings.push(ring);
       }
-    });
-  }, [stations]);
 
-  // Rebuild 3D satellite orbits & clickable moving satellites whenever tracks change
+      if (!isHero) {
+        const hitMesh = new THREE.Mesh(
+          hitGeo,
+          new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false })
+        );
+        hitMesh.position.copy(pos);
+        hitMesh.userData.stationName = st.name;
+        stGroup.add(hitMesh);
+        refs.hitTargets.push(hitMesh);
+      }
+
+      refs.stationsGroup.add(stGroup);
+    });
+  }, [stations, selectedStationName, isHero]);
+
+  // Rebuild visibility-shaded 90-min ground tracks & clickable satellite markers.
   useEffect(() => {
     const refs = sceneRefs.current;
     if (!refs) return;
 
     while (refs.orbitsGroup.children.length > 0) {
       const child = refs.orbitsGroup.children.pop();
-      if (child.traverse) {
-        child.traverse((node) => {
-          if (node.geometry) node.geometry.dispose();
-          if (node.material) node.material.dispose();
-        });
-      } else {
-        if (child.geometry) child.geometry.dispose();
-        if (child.material) child.material.dispose();
-      }
+      child.traverse?.((node) => {
+        if (node.geometry) node.geometry.dispose();
+        if (node.material) node.material.dispose();
+      });
     }
     refs.movingSats = [];
-    refs.hitTargets = [];
+    refs.hitTargets = refs.hitTargets.filter((h) => h.userData.stationName);
 
     const satGeo = new THREE.SphereGeometry(isHero ? 0.022 : 0.028, 14, 14);
-    const hitGeo = new THREE.SphereGeometry(0.085, 8, 8); // generous click area
+    const hitGeo = new THREE.SphereGeometry(0.085, 8, 8);
     const haloGeo = new THREE.SphereGeometry(0.048, 12, 12);
 
     tracks.forEach((track, idx) => {
-      if (track.points.length < 4) return;
+      if (track.points.length < 3) return;
       const altRatio = 1 + Math.min(0.28, 0.1 + (idx % 3) * 0.04);
-      const pts3d = track.points.map((pt) =>
-        latLonToVector3(pt.lat, pt.lon, EARTH_RADIUS * altRatio)
-      );
-
-      const curve = new THREE.CatmullRomCurve3(pts3d);
-      const lineGeo = new THREE.BufferGeometry().setFromPoints(curve.getPoints(120));
       const isUrgent = track.priority === 3;
       const isSelected = selectedSatelliteName === track.name;
       const hasSelection = Boolean(selectedSatelliteName);
 
-      const lineMat = new THREE.LineBasicMaterial({
-        color: isSelected ? '#67e8f9' : isUrgent ? '#22d3ee' : '#8ea0b5',
-        transparent: true,
-        opacity: isSelected
-          ? 0.98
-          : hasSelection
-            ? 0.14
-            : isUrgent
-              ? 0.72
-              : 0.3,
-      });
-      refs.orbitsGroup.add(new THREE.Line(lineGeo, lineMat));
+      // Split track into consecutive visible vs non-visible segments:
+      // SOLID cyan where an online station can see it, FADED elsewhere!
+      let segPts = [];
+      let segVisible = track.points[0].visible;
+
+      const flushSegment = () => {
+        if (segPts.length < 2) return;
+        const lineGeo = new THREE.BufferGeometry().setFromPoints(segPts);
+        const opacity = segVisible
+          ? isSelected
+            ? 1.0
+            : hasSelection
+              ? 0.35
+              : 0.92
+          : isSelected
+            ? 0.45
+            : hasSelection
+              ? 0.08
+              : 0.2;
+        const color = segVisible
+          ? '#22d3ee'
+          : isUrgent
+            ? '#67e8f9'
+            : '#8ea0b5';
+        const lineMat = new THREE.LineBasicMaterial({ color, transparent: true, opacity });
+        refs.orbitsGroup.add(new THREE.Line(lineGeo, lineMat));
+      };
+
+      for (const pt of track.points) {
+        const v3 = latLonToVector3(pt.lat, pt.lon, EARTH_RADIUS * altRatio);
+        if (pt.visible !== segVisible) {
+          segPts.push(v3); // join segment seamlessly
+          flushSegment();
+          segPts = [v3];
+          segVisible = pt.visible;
+        } else {
+          segPts.push(v3);
+        }
+      }
+      flushSegment();
 
       const satGroup = new THREE.Group();
-      const satMat = new THREE.MeshBasicMaterial({
-        color: isSelected ? '#a5f3fc' : isUrgent ? '#67e8f9' : '#f1f5f9',
-      });
-      const satMesh = new THREE.Mesh(satGeo, satMat);
+      const satMesh = new THREE.Mesh(
+        satGeo,
+        new THREE.MeshBasicMaterial({
+          color: isSelected ? '#a5f3fc' : isUrgent ? '#67e8f9' : '#f1f5f9',
+        })
+      );
       satGroup.add(satMesh);
 
-      // Subtle glowing selection halo (shown only when selected)
-      const haloMat = new THREE.MeshBasicMaterial({
-        color: '#22d3ee',
-        transparent: true,
-        opacity: 0.32,
-        depthWrite: false,
-      });
-      const haloMesh = new THREE.Mesh(haloGeo, haloMat);
+      const haloMesh = new THREE.Mesh(
+        haloGeo,
+        new THREE.MeshBasicMaterial({
+          color: '#22d3ee',
+          transparent: true,
+          opacity: 0.32,
+          depthWrite: false,
+        })
+      );
       haloMesh.visible = isSelected;
       satGroup.add(haloMesh);
 
-      // Invisible larger sphere so clicking a moving satellite feels effortless
       if (!isHero) {
-        const hitMat = new THREE.MeshBasicMaterial({
-          transparent: true,
-          opacity: 0,
-          depthWrite: false,
-        });
-        const hitMesh = new THREE.Mesh(hitGeo, hitMat);
+        const hitMesh = new THREE.Mesh(
+          hitGeo,
+          new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false })
+        );
         hitMesh.userData.satelliteName = track.name;
         satGroup.add(hitMesh);
         refs.hitTargets.push(hitMesh);
       }
 
       refs.orbitsGroup.add(satGroup);
-
       refs.movingSats.push({
         name: track.name,
         group: satGroup,
         halo: haloMesh,
-        curve,
-        progress: (0.45 + idx * 0.11) % 1,
-        speed: isUrgent ? 0.042 : 0.03,
+        altRatio,
       });
     });
   }, [tracks, selectedSatelliteName, isHero]);
 
-  // Graceful fallback if WebGL is disabled/unavailable in browser.
   if (webglFailed) {
     return (
       <GlobeCanvas
         satellites={satellites}
         stations={stations}
-        referenceTime={referenceTime}
+        referenceTime={new Date(effectiveTimeMs)}
         mode={mode}
       />
     );
@@ -632,9 +833,8 @@ export default function RealEarth3D({
         <div>
           <h2>3D Orbital Network</h2>
           <p className="muted" style={{ margin: '2px 0 0' }}>
-            {hoveredSat
-              ? `Click to inspect ${hoveredSat}`
-              : `Click any moving dot to inspect · ${satellites.length} orbits · ${stations.filter((s) => s.online).length}/${stations.length} online`}
+            {hoveredLabel ||
+              `Click satellites or stations · Solid cyan track = visible · Real UTC day/night`}
           </p>
         </div>
 
@@ -643,10 +843,10 @@ export default function RealEarth3D({
             type="button"
             className="btn btn--ghost btn--sm icon-btn"
             onClick={() => setNightMode((v) => !v)}
-            title="Switch between NASA Blue Marble and Night Lights"
+            title="Switch between Real UTC Day/Night and Night Lights"
           >
             {nightMode ? <Sun size={14} /> : <Moon size={14} />}
-            <span>{nightMode ? 'Day' : 'Night'}</span>
+            <span>{nightMode ? 'Solar' : 'Night'}</span>
           </button>
           <button
             type="button"
@@ -665,22 +865,22 @@ export default function RealEarth3D({
 
       <div className="legend-row">
         <span className="legend-item">
-          <span className="legend-dot legend-dot--cyan" /> Online station beacon
+          <span className="legend-dot legend-dot--cyan" /> Online station (click for radar)
         </span>
         <span className="legend-item">
-          <span className="legend-dot legend-dot--offline" /> Offline station
+          <span className="legend-dot legend-dot--offline" /> Offline
         </span>
         <span className="legend-item">
-          <span className="legend-sat legend-sat--cyan" /> Urgent sat (P3)
+          <span className="legend-sat legend-sat--cyan" /> P3 sat
         </span>
         <span className="legend-item">
-          <span className="legend-sat" /> Standard sat (P1–P2)
+          <span className="legend-sat" /> P1–P2 sat
         </span>
       </div>
 
-      {/* Quick clickable chips so satellites are also selectable when behind the Earth */}
-      {onSelectSatellite && satellites.length > 0 && (
-        <div className="globe-sat-chips" aria-label="Select satellite to inspect">
+      {/* Quick clickable satellite & station chips */}
+      {(onSelectSatellite || onSelectStation) && (
+        <div className="globe-sat-chips" aria-label="Select satellite or station">
           {satellites.map((sat) => {
             const active = selectedSatelliteName === sat.name;
             return (
@@ -688,9 +888,22 @@ export default function RealEarth3D({
                 key={sat.name}
                 type="button"
                 className={`chip ${active ? 'chip--active' : ''}`}
-                onClick={() => onSelectSatellite(active ? null : sat.name)}
+                onClick={() => onSelectSatellite?.(active ? null : sat.name)}
               >
                 {sat.name} · P{sat.priority}
+              </button>
+            );
+          })}
+          {stations.map((st) => {
+            const active = selectedStationName === st.name;
+            return (
+              <button
+                key={st.name}
+                type="button"
+                className={`chip chip--station ${active ? 'chip--active' : ''}`}
+                onClick={() => onSelectStation?.(active ? null : st.name)}
+              >
+                ◎ {st.name}
               </button>
             );
           })}
