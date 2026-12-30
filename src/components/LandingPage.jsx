@@ -110,7 +110,7 @@ export default function LandingPage({
     {
       num: '03',
       icon: ShieldCheck,
-      title: 'Explain Every Conflict',
+      title: 'Explain Every Decision',
       body: 'Every rejected pass tells you the plain-English reason, the exact booking that blocked it, and the next open pass for that satellite.',
     },
     {
@@ -207,7 +207,7 @@ export default function LandingPage({
               <DecryptedText text="Every pass planned." speedMs={22} />
               <br />
               <span className="headline-gradient">
-                <DecryptedText text="Every conflict explained." speedMs={26} />
+                <DecryptedText text="Every decision clear." speedMs={26} />
               </span>
             </motion.h1>
 

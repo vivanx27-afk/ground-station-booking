@@ -1,13 +1,15 @@
 import { useState } from 'react';
+import { Globe, CloudLightning, WifiOff, RotateCcw, ClipboardCheck, Clipboard, Download } from 'lucide-react';
 
 /**
  * Interactive mission-control panel:
- *  - Toggle any ground station online / offline
- *  - Adjust weather risk slider (0-100%) per station
- *  - Add an urgent request (sets a satellite to P3 and adds +1 contact needed)
- *  - Upload custom satellites.json / stations.json
- *  - Export schedule as CSV
- *  - Reset everything back to default sample data
+ *  - One-click Demo Scenario Presets (Normal Ops, Arctic Storm, Station Outage)
+ *  - One-click Live CelesTrak satellite loader (falls back safely if offline)
+ *  - Toggle any ground station online / offline & adjust weather sliders
+ *  - Weather cutoff slider & Cost vs Coverage balance slider
+ *  - Add an urgent request (P3, +1 contact needed)
+ *  - Upload custom JSON or download editable sample JSON templates
+ *  - Export schedule as CSV or copy plain-text Mission Brief
  */
 export default function ControlsPanel({
   stations,
@@ -15,6 +17,12 @@ export default function ControlsPanel({
   maxWeatherRisk = 80,
   costWeight = 25,
   lockedCount = 0,
+  liveLoading = false,
+  onLoadLiveSatellites,
+  onApplyPreset,
+  onDownloadSampleJson,
+  onCopyBrief,
+  briefCopied = false,
   onChangeMaxWeatherRisk,
   onChangeCostWeight,
   onClearLocks,
@@ -49,7 +57,16 @@ export default function ControlsPanel({
         <div className="btn-group">
           <button
             type="button"
-            className="btn btn--sm"
+            className="btn btn--sm icon-btn"
+            onClick={onCopyBrief}
+            title="Copy plain-text Mission Brief to clipboard"
+          >
+            {briefCopied ? <ClipboardCheck size={13} /> : <Clipboard size={13} />}
+            <span>{briefCopied ? 'Brief Copied!' : 'Copy Brief'}</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn--ghost btn--sm"
             onClick={() => onExportCsv(false)}
           >
             Export Booked CSV
@@ -69,6 +86,48 @@ export default function ControlsPanel({
             Reset
           </button>
         </div>
+      </div>
+
+      {/* One-Click Demo Scenario Presets + Live CelesTrak Loader */}
+      <div className="preset-bar">
+        <div className="preset-group">
+          <span className="preset-label mono">DEMO SCENARIOS:</span>
+          <button
+            type="button"
+            className="chip icon-btn"
+            onClick={() => onApplyPreset?.('normal')}
+          >
+            <RotateCcw size={11} />
+            <span>Normal Ops</span>
+          </button>
+          <button
+            type="button"
+            className="chip icon-btn"
+            onClick={() => onApplyPreset?.('storm')}
+          >
+            <CloudLightning size={11} />
+            <span>Arctic Storm</span>
+          </button>
+          <button
+            type="button"
+            className="chip icon-btn"
+            onClick={() => onApplyPreset?.('outage')}
+          >
+            <WifiOff size={11} />
+            <span>Station Outage</span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          className="btn btn--glow btn--sm icon-btn"
+          onClick={onLoadLiveSatellites}
+          disabled={liveLoading}
+          title="Fetch real current TLEs (ISS, Sentinel-2A, NOAA, Landsat, Hubble) from CelesTrak"
+        >
+          <Globe size={13} />
+          <span>{liveLoading ? 'Fetching Live TLEs…' : 'Load Live Satellites'}</span>
+        </button>
       </div>
 
       {/* Station Online/Offline + Weather Risk Sliders */}
@@ -204,7 +263,18 @@ export default function ControlsPanel({
 
         <div className="upload-group">
           <div className="field">
-            <label htmlFor="upload-satellites">Upload satellites JSON</label>
+            <label htmlFor="upload-satellites">
+              Upload satellites JSON{' '}
+              {onDownloadSampleJson && (
+                <button
+                  type="button"
+                  className="inline-link-btn"
+                  onClick={() => onDownloadSampleJson('satellites')}
+                >
+                  <Download size={10} /> sample
+                </button>
+              )}
+            </label>
             <input
               id="upload-satellites"
               type="file"
@@ -214,7 +284,18 @@ export default function ControlsPanel({
           </div>
 
           <div className="field">
-            <label htmlFor="upload-stations">Upload stations JSON</label>
+            <label htmlFor="upload-stations">
+              Upload stations JSON{' '}
+              {onDownloadSampleJson && (
+                <button
+                  type="button"
+                  className="inline-link-btn"
+                  onClick={() => onDownloadSampleJson('stations')}
+                >
+                  <Download size={10} /> sample
+                </button>
+              )}
+            </label>
             <input
               id="upload-stations"
               type="file"

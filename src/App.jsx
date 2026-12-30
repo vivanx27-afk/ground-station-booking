@@ -7,9 +7,12 @@ import {
   DEFAULT_MAX_WEATHER_RISK,
   compareSchedules,
   diffSchedules,
+  runStationStressTest,
   schedulePriority,
 } from './lib/scheduler.js';
 import { scheduleToCsv, downloadCsv } from './lib/csvExport.js';
+import { fetchLiveSatellites } from './lib/celestrak.js';
+import { buildMissionBrief, downloadJsonFile } from './lib/missionBrief.js';
 
 import GlobeCanvas from './components/GlobeCanvas.jsx';
 import SatelliteInfoPanel from './components/SatelliteInfoPanel.jsx';
@@ -17,6 +20,7 @@ import StationRadar from './components/StationRadar.jsx';
 import ReplayBar from './components/ReplayBar.jsx';
 import BeforeAfterWipe from './components/BeforeAfterWipe.jsx';
 import OpsInsightsPanel from './components/OpsInsightsPanel.jsx';
+import AlgorithmCard from './components/AlgorithmCard.jsx';
 import PassTimeline from './components/PassTimeline.jsx';
 import ControlsPanel from './components/ControlsPanel.jsx';
 import ComparisonCard from './components/ComparisonCard.jsx';
@@ -73,6 +77,9 @@ export default function App() {
   const [lastDiff, setLastDiff] = useState(null);
   const [outageRippleEvent, setOutageRippleEvent] = useState(null);
   const [rebookedHighlightIds, setRebookedHighlightIds] = useState([]);
+  const [liveLoading, setLiveLoading] = useState(false);
+  const [briefCopied, setBriefCopied] = useState(false);
+  const [dataSourceKind, setDataSourceKind] = useState('sample'); // 'sample' | 'live' | 'custom'
   const previousPriorityRef = useRef(null);
 
   const windowStartMs = windowStart.getTime();
@@ -115,6 +122,7 @@ export default function App() {
       setStations(staParsed.items);
       setSatMeta({ isSample: satParsed.isSample, label: satParsed.label });
       setStaMeta({ isSample: staParsed.isSample, label: staParsed.label });
+      setDataSourceKind(satParsed.isSample || staParsed.isSample ? 'sample' : 'custom');
       setWindowStart(new Date());
     } catch (err) {
       setErrors([err.message || 'Failed to load default JSON files.']);
@@ -292,6 +300,130 @@ export default function App() {
     setSatellites(nextSatellites);
   }
 
+  // One-click Live CelesTrak TLE fetcher (safe error fallback, never fakes data).
+  async function handleLoadLiveSatellites() {
+    setLiveLoading(true);
+    setErrors([]);
+    try {
+      const result = await fetchLiveSatellites();
+      if (result.error) {
+        setErrors([result.error]);
+        return;
+      }
+      setSatellites(result.items);
+      setSatMeta({ isSample: false, label: result.label });
+      setDataSourceKind('live');
+      setWindowStart(new Date());
+      setReplayOffsetMs(0);
+      setSelectedSatelliteName(null);
+      setSelectedPassId(null);
+      setLockedPassIds([]);
+      setLastEvent(
+        `Loaded ${result.items.length} live satellites from CelesTrak${result.failedNames.length ? ` (${result.failedNames.length} skipped)` : ''}`
+      );
+      setLastDiff(null);
+    } finally {
+      setLiveLoading(false);
+    }
+  }
+
+  // One-click Demo Scenario Presets for effortless live hackathon demos.
+  function handleApplyPreset(preset) {
+    if (preset === 'normal') {
+      const restored = stations.map((s) => ({
+        ...s,
+        online: true,
+        weatherRisk:
+          s.name === 'Santiago'
+            ? 15
+            : s.name === 'Bengaluru'
+              ? 20
+              : s.name === 'Svalbard'
+                ? 35
+                : s.name === 'Fairbanks'
+                  ? 50
+                  : Math.min(40, s.weatherRisk),
+      }));
+      recordScheduleChange('Preset: Normal Ops', {
+        stations: restored,
+        maxWeatherRisk: DEFAULT_MAX_WEATHER_RISK,
+      });
+      setMaxWeatherRisk(DEFAULT_MAX_WEATHER_RISK);
+      setStations(restored);
+      return;
+    }
+
+    if (preset === 'storm') {
+      const stormNames = new Set(['Svalbard', 'Fairbanks']);
+      const stormy = stations.map((s, idx) =>
+        stormNames.has(s.name) || (stations.every((x) => !stormNames.has(x.name)) && idx === 0)
+          ? { ...s, online: true, weatherRisk: s.name === 'Fairbanks' ? 95 : 90 }
+          : s
+      );
+      recordScheduleChange('Preset: Arctic Storm (weather cutoff >80%)', {
+        stations: stormy,
+      });
+      setStations(stormy);
+      return;
+    }
+
+    if (preset === 'outage') {
+      const target =
+        stations.find((s) => s.name === 'Santiago') ||
+        stations.find((s) => s.online) ||
+        stations[0];
+      if (!target) return;
+      const nextStations = stations.map((s) =>
+        s.name === target.name ? { ...s, online: false } : s
+      );
+      recordScheduleChange(`Preset: ${target.name} Station Outage`, {
+        stations: nextStations,
+      });
+      setOutageRippleEvent({ stationName: target.name, id: Date.now() });
+      setStations(nextStations);
+    }
+  }
+
+  function handleDownloadSampleJson(type) {
+    if (type === 'satellites') {
+      downloadJsonFile(
+        { isSample: dataSourceKind === 'sample', label: satMeta.label, satellites },
+        'satellites.json'
+      );
+    } else {
+      downloadJsonFile(
+        { isSample: dataSourceKind === 'sample', label: staMeta.label, stations },
+        'stations.json'
+      );
+    }
+  }
+
+  async function handleCopyBrief() {
+    const stressTop =
+      runStationStressTest(prediction.passes, comparison.priority, schedulerOptions)[0] ||
+      null;
+    const text = buildMissionBrief({
+      schedule: activeSchedule,
+      comparison,
+      stressTop,
+      lastDiff,
+      sourceLabel:
+        dataSourceKind === 'live'
+          ? satMeta.label
+          : usingSampleData
+            ? 'Sample JSON (illustrative)'
+            : 'Custom Uploaded JSON',
+      predictedPassCount: prediction.passes.length,
+    });
+    try {
+      await navigator.clipboard.writeText(text);
+      setBriefCopied(true);
+      window.setTimeout(() => setBriefCopied(false), 2200);
+    } catch {
+      setErrors(['Could not access clipboard — check browser permissions.']);
+    }
+  }
+
   async function handleFileUpload(event, type) {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -312,6 +444,7 @@ export default function App() {
           isSample: parsed.isSample,
           label: parsed.label || `Uploaded: ${file.name}`,
         });
+        setDataSourceKind(parsed.isSample ? 'sample' : 'custom');
         setLastEvent(`Loaded satellites from ${file.name}`);
         setLastDiff(null);
       } else {
@@ -395,10 +528,14 @@ export default function App() {
             <span>Front Page</span>
           </button>
           <span
-            className={`sample-badge ${usingSampleData ? '' : 'sample-badge--custom'}`}
+            className={`sample-badge ${dataSourceKind === 'live' ? 'sample-badge--live' : usingSampleData ? '' : 'sample-badge--custom'}`}
             title={[satMeta.label, staMeta.label].filter(Boolean).join(' | ')}
           >
-            {usingSampleData ? 'Sample Data Active' : 'Custom JSON Loaded'}
+            {dataSourceKind === 'live'
+              ? 'Live CelesTrak'
+              : usingSampleData
+                ? 'Sample Data Active'
+                : 'Custom JSON Loaded'}
           </span>
           <button
             type="button"
@@ -568,13 +705,19 @@ export default function App() {
             windowStartMs={windowStartMs}
           />
 
-          {/* Interactive Controls (incl. Weather Cutoff & Cost/Coverage slider) */}
+          {/* Interactive Controls (incl. Presets, Live TLEs, Weather Cutoff & Balance slider) */}
           <ControlsPanel
             stations={stations}
             satellites={satellites}
             maxWeatherRisk={maxWeatherRisk}
             costWeight={costWeight}
             lockedCount={lockedPassIds.length}
+            liveLoading={liveLoading}
+            onLoadLiveSatellites={handleLoadLiveSatellites}
+            onApplyPreset={handleApplyPreset}
+            onDownloadSampleJson={handleDownloadSampleJson}
+            onCopyBrief={handleCopyBrief}
+            briefCopied={briefCopied}
             onChangeMaxWeatherRisk={handleChangeMaxWeatherRisk}
             onChangeCostWeight={handleChangeCostWeight}
             onClearLocks={handleClearLocks}
@@ -618,6 +761,12 @@ export default function App() {
             onChangeStrategy={setStrategy}
             lockedPassIds={lockedPassIds}
             onToggleLock={handleToggleLock}
+          />
+
+          {/* 30-second transparent algorithm explainer for judge Q&A */}
+          <AlgorithmCard
+            maxWeatherRisk={maxWeatherRisk}
+            costWeight={costWeight}
           />
         </>
       )}
