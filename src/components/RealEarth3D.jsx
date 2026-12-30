@@ -112,24 +112,36 @@ export default function RealEarth3D({
   referenceTime,
   mode = 'dashboard', // 'hero' | 'dashboard'
   scrollProgress = 0, // 0..1 from LandingPage scroll animation
+  selectedSatelliteName = null,
+  onSelectSatellite,
 }) {
   const isHero = mode === 'hero';
   const mountRef = useRef(null);
   const sceneRefs = useRef(null);
+  const pointerDownRef = useRef({ x: 0, y: 0 });
 
   const [webglFailed, setWebglFailed] = useState(false);
   const [autoSpin, setAutoSpin] = useState(isHero);
   const [nightMode, setNightMode] = useState(false);
+  const [hoveredSat, setHoveredSat] = useState(null);
 
-  // Ref mirrors so the rAF loop always reads latest state without rebuilding the WebGL scene.
+  // Ref mirrors so the rAF loop & pointer handlers always read latest state.
   const autoSpinRef = useRef(autoSpin);
   const scrollRef = useRef(scrollProgress);
+  const onSelectSatRef = useRef(onSelectSatellite);
+  const selectedSatRef = useRef(selectedSatelliteName);
   useEffect(() => {
     autoSpinRef.current = autoSpin;
   }, [autoSpin]);
   useEffect(() => {
     scrollRef.current = scrollProgress;
   }, [scrollProgress]);
+  useEffect(() => {
+    onSelectSatRef.current = onSelectSatellite;
+  }, [onSelectSatellite]);
+  useEffect(() => {
+    selectedSatRef.current = selectedSatelliteName;
+  }, [selectedSatelliteName]);
 
   // Compute satellite ground tracks whenever satellites or referenceTime change.
   const tracks = useMemo(() => {
@@ -265,6 +277,51 @@ export default function RealEarth3D({
     globeGroup.add(stationsGroup);
     globeGroup.add(orbitsGroup);
 
+    // Raycaster for clicking & hovering moving 3D satellites
+    const raycaster = new THREE.Raycaster();
+    const pointerNdc = new THREE.Vector2();
+
+    function getHitSatelliteName(clientX, clientY) {
+      const refs = sceneRefs.current;
+      if (!refs || refs.hitTargets.length === 0) return null;
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointerNdc, camera);
+      const hits = raycaster.intersectObjects(refs.hitTargets, false);
+      return hits.length > 0 ? hits[0].object.userData.satelliteName : null;
+    }
+
+    function handlePointerDown(e) {
+      pointerDownRef.current = { x: e.clientX, y: e.clientY };
+    }
+
+    function handlePointerMove(e) {
+      if (isHero) return;
+      const hitName = getHitSatelliteName(e.clientX, e.clientY);
+      setHoveredSat(hitName);
+      renderer.domElement.style.cursor = hitName ? 'pointer' : 'grab';
+    }
+
+    function handlePointerUp(e) {
+      if (isHero) return;
+      const moved = Math.hypot(
+        e.clientX - pointerDownRef.current.x,
+        e.clientY - pointerDownRef.current.y
+      );
+      if (moved > 6) return; // user was dragging the globe, not clicking
+      const hitName = getHitSatelliteName(e.clientX, e.clientY);
+      if (hitName && onSelectSatRef.current) {
+        onSelectSatRef.current(hitName);
+      }
+    }
+
+    if (!isHero) {
+      renderer.domElement.addEventListener('pointerdown', handlePointerDown);
+      renderer.domElement.addEventListener('pointermove', handlePointerMove);
+      renderer.domElement.addEventListener('pointerup', handlePointerUp);
+    }
+
     // Save references for updates & animation
     sceneRefs.current = {
       renderer,
@@ -281,6 +338,7 @@ export default function RealEarth3D({
       sunLight,
       pulseRings: [],
       movingSats: [],
+      hitTargets: [],
     };
 
     // Handle container resize cleanly
@@ -338,7 +396,17 @@ export default function RealEarth3D({
       for (const item of refs.movingSats) {
         item.progress = (item.progress + dt * item.speed) % 1;
         const pos = item.curve.getPointAt(item.progress);
-        item.mesh.position.copy(pos);
+        item.group.position.copy(pos);
+
+        // Gentle pulsing halo around the currently selected satellite
+        if (item.halo) {
+          const isSel = selectedSatRef.current === item.name;
+          item.halo.visible = isSel;
+          if (isSel) {
+            const p = 1 + Math.sin(elapsed * 5) * 0.25;
+            item.halo.scale.set(p, p, p);
+          }
+        }
       }
 
       controls.update();
@@ -349,6 +417,11 @@ export default function RealEarth3D({
 
     return () => {
       cancelAnimationFrame(rafId);
+      if (!isHero) {
+        renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
+        renderer.domElement.removeEventListener('pointermove', handlePointerMove);
+        renderer.domElement.removeEventListener('pointerup', handlePointerUp);
+      }
       resizeObserver.disconnect();
       controls.dispose();
       earthGeo.dispose();
@@ -439,19 +512,29 @@ export default function RealEarth3D({
     });
   }, [stations]);
 
-  // Rebuild 3D satellite orbits & moving satellites whenever tracks change
+  // Rebuild 3D satellite orbits & clickable moving satellites whenever tracks change
   useEffect(() => {
     const refs = sceneRefs.current;
     if (!refs) return;
 
     while (refs.orbitsGroup.children.length > 0) {
       const child = refs.orbitsGroup.children.pop();
-      if (child.geometry) child.geometry.dispose();
-      if (child.material) child.material.dispose();
+      if (child.traverse) {
+        child.traverse((node) => {
+          if (node.geometry) node.geometry.dispose();
+          if (node.material) node.material.dispose();
+        });
+      } else {
+        if (child.geometry) child.geometry.dispose();
+        if (child.material) child.material.dispose();
+      }
     }
     refs.movingSats = [];
+    refs.hitTargets = [];
 
-    const satGeo = new THREE.SphereGeometry(0.022, 12, 12);
+    const satGeo = new THREE.SphereGeometry(isHero ? 0.022 : 0.028, 14, 14);
+    const hitGeo = new THREE.SphereGeometry(0.085, 8, 8); // generous click area
+    const haloGeo = new THREE.SphereGeometry(0.048, 12, 12);
 
     tracks.forEach((track, idx) => {
       if (track.points.length < 4) return;
@@ -461,29 +544,67 @@ export default function RealEarth3D({
       );
 
       const curve = new THREE.CatmullRomCurve3(pts3d);
-      const tubeGeo = new THREE.BufferGeometry().setFromPoints(curve.getPoints(120));
+      const lineGeo = new THREE.BufferGeometry().setFromPoints(curve.getPoints(120));
       const isUrgent = track.priority === 3;
-      const lineMat = new THREE.LineBasicMaterial({
-        color: isUrgent ? '#22d3ee' : '#8ea0b5',
-        transparent: true,
-        opacity: isUrgent ? 0.75 : 0.3,
-      });
-      refs.orbitsGroup.add(new THREE.Line(tubeGeo, lineMat));
+      const isSelected = selectedSatelliteName === track.name;
+      const hasSelection = Boolean(selectedSatelliteName);
 
+      const lineMat = new THREE.LineBasicMaterial({
+        color: isSelected ? '#67e8f9' : isUrgent ? '#22d3ee' : '#8ea0b5',
+        transparent: true,
+        opacity: isSelected
+          ? 0.98
+          : hasSelection
+            ? 0.14
+            : isUrgent
+              ? 0.72
+              : 0.3,
+      });
+      refs.orbitsGroup.add(new THREE.Line(lineGeo, lineMat));
+
+      const satGroup = new THREE.Group();
       const satMat = new THREE.MeshBasicMaterial({
-        color: isUrgent ? '#67e8f9' : '#f1f5f9',
+        color: isSelected ? '#a5f3fc' : isUrgent ? '#67e8f9' : '#f1f5f9',
       });
       const satMesh = new THREE.Mesh(satGeo, satMat);
-      refs.orbitsGroup.add(satMesh);
+      satGroup.add(satMesh);
+
+      // Subtle glowing selection halo (shown only when selected)
+      const haloMat = new THREE.MeshBasicMaterial({
+        color: '#22d3ee',
+        transparent: true,
+        opacity: 0.32,
+        depthWrite: false,
+      });
+      const haloMesh = new THREE.Mesh(haloGeo, haloMat);
+      haloMesh.visible = isSelected;
+      satGroup.add(haloMesh);
+
+      // Invisible larger sphere so clicking a moving satellite feels effortless
+      if (!isHero) {
+        const hitMat = new THREE.MeshBasicMaterial({
+          transparent: true,
+          opacity: 0,
+          depthWrite: false,
+        });
+        const hitMesh = new THREE.Mesh(hitGeo, hitMat);
+        hitMesh.userData.satelliteName = track.name;
+        satGroup.add(hitMesh);
+        refs.hitTargets.push(hitMesh);
+      }
+
+      refs.orbitsGroup.add(satGroup);
 
       refs.movingSats.push({
-        mesh: satMesh,
+        name: track.name,
+        group: satGroup,
+        halo: haloMesh,
         curve,
         progress: (0.45 + idx * 0.11) % 1,
-        speed: isUrgent ? 0.045 : 0.032,
+        speed: isUrgent ? 0.042 : 0.03,
       });
     });
-  }, [tracks]);
+  }, [tracks, selectedSatelliteName, isHero]);
 
   // Graceful fallback if WebGL is disabled/unavailable in browser.
   if (webglFailed) {
@@ -511,8 +632,9 @@ export default function RealEarth3D({
         <div>
           <h2>3D Orbital Network</h2>
           <p className="muted" style={{ margin: '2px 0 0' }}>
-            Drag to rotate · Scroll to zoom · {satellites.length} orbits ·{' '}
-            {stations.filter((s) => s.online).length}/{stations.length} online
+            {hoveredSat
+              ? `Click to inspect ${hoveredSat}`
+              : `Click any moving dot to inspect · ${satellites.length} orbits · ${stations.filter((s) => s.online).length}/${stations.length} online`}
           </p>
         </div>
 
@@ -549,12 +671,31 @@ export default function RealEarth3D({
           <span className="legend-dot legend-dot--offline" /> Offline station
         </span>
         <span className="legend-item">
-          <span className="legend-sq legend-sq--cyan" /> Urgent orbit (P3)
+          <span className="legend-sat legend-sat--cyan" /> Urgent sat (P3)
         </span>
         <span className="legend-item">
-          <span className="legend-sq" /> Standard orbit (P1–P2)
+          <span className="legend-sat" /> Standard sat (P1–P2)
         </span>
       </div>
+
+      {/* Quick clickable chips so satellites are also selectable when behind the Earth */}
+      {onSelectSatellite && satellites.length > 0 && (
+        <div className="globe-sat-chips" aria-label="Select satellite to inspect">
+          {satellites.map((sat) => {
+            const active = selectedSatelliteName === sat.name;
+            return (
+              <button
+                key={sat.name}
+                type="button"
+                className={`chip ${active ? 'chip--active' : ''}`}
+                onClick={() => onSelectSatellite(active ? null : sat.name)}
+              >
+                {sat.name} · P{sat.priority}
+              </button>
+            );
+          })}
+        </div>
+      )}
     </section>
   );
 }

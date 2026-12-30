@@ -1799,3 +1799,145 @@ td.mono {
     animation: none;
   }
 }
+
+/* ============================================================================
+ * Clickable 3D Satellite Inspector & Quick Chips
+ * ========================================================================== */
+
+.legend-sat {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+  background: #f1f5f9;
+}
+
+.legend-sat--cyan {
+  background: #67e8f9;
+  box-shadow: 0 0 8px rgba(34, 211, 238, 0.7);
+}
+
+.globe-sat-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.sat-inspector {
+  background: linear-gradient(160deg, rgba(13, 24, 38, 0.96), rgba(7, 13, 22, 0.98));
+  border: 1px solid var(--cyan-border);
+  border-radius: 12px;
+  padding: 18px 20px;
+  margin-bottom: 18px;
+  box-shadow: 0 0 32px rgba(34, 211, 238, 0.08);
+  animation: panelFadeIn 0.2s ease-out;
+}
+
+@keyframes panelFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.sat-inspector-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.sat-inspector-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.sat-inspector-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  background: var(--cyan-soft);
+  border: 1px solid var(--cyan-border);
+  color: var(--cyan);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.sat-inspector-name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 3px;
+  font-size: 16px;
+}
+
+.sat-telem-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.sat-telem-cell {
+  background: rgba(5, 10, 17, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sat-telem-lbl {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--text-muted);
+}
+
+.sat-telem-val {
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.sat-inspector-body {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.sat-pass-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.tle-block {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #04080e;
+  border: 1px solid var(--border);
+  color: #cbd5e1;
+  font-size: 11px;
+  overflow-x: auto;
+  line-height: 1.5;
+}

@@ -11,6 +11,7 @@ import {
 import { scheduleToCsv, downloadCsv } from './lib/csvExport.js';
 
 import RealEarth3D from './components/RealEarth3D.jsx';
+import SatelliteInfoPanel from './components/SatelliteInfoPanel.jsx';
 import PassTimeline from './components/PassTimeline.jsx';
 import ControlsPanel from './components/ControlsPanel.jsx';
 import ComparisonCard from './components/ComparisonCard.jsx';
@@ -45,6 +46,7 @@ export default function App() {
   const [strategy, setStrategy] = useState('priority');
   const [filterMode, setFilterMode] = useState('BOOKED');
   const [selectedPassId, setSelectedPassId] = useState(null);
+  const [selectedSatelliteName, setSelectedSatelliteName] = useState(null);
 
   // Live "what changed" banner state
   const [lastEvent, setLastEvent] = useState(null);
@@ -58,6 +60,7 @@ export default function App() {
     setLastEvent(null);
     setLastDiff(null);
     setSelectedPassId(null);
+    setSelectedSatelliteName(null);
     previousPriorityRef.current = null;
 
     try {
@@ -388,6 +391,8 @@ export default function App() {
               stations={stations}
               referenceTime={windowStart}
               mode="dashboard"
+              selectedSatelliteName={selectedSatelliteName}
+              onSelectSatellite={setSelectedSatelliteName}
             />
 
             <div className="dashboard-side">
@@ -395,6 +400,18 @@ export default function App() {
               <UtilizationPanel schedule={activeSchedule} />
             </div>
           </div>
+
+          {/* Click-to-inspect Satellite Telemetry & Booking Panel */}
+          {selectedSatelliteName && (
+            <SatelliteInfoPanel
+              satellite={satellites.find((s) => s.name === selectedSatelliteName)}
+              schedule={activeSchedule}
+              referenceTime={windowStart}
+              onClose={() => setSelectedSatelliteName(null)}
+              onBoostUrgent={handleAddUrgentRequest}
+              onInspectDecision={(decision) => setSelectedPassId(decision.pass.id)}
+            />
+          )}
 
           {/* Interactive Controls */}
           <ControlsPanel
