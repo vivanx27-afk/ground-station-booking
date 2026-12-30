@@ -1,0 +1,42 @@
+{
+  "isSample": true,
+  "label": "Sample Data — Illustrative Ground Stations (not live network status)",
+  "stations": [
+    {
+      "name": "Bengaluru",
+      "lat": 13.03,
+      "lon": 77.57,
+      "minElevation": 10,
+      "pricePerMin": 18,
+      "online": true,
+      "weatherRisk": 20
+    },
+    {
+      "name": "Svalbard",
+      "lat": 78.23,
+      "lon": 15.39,
+      "minElevation": 10,
+      "pricePerMin": 28,
+      "online": true,
+      "weatherRisk": 35
+    },
+    {
+      "name": "Santiago",
+      "lat": -33.45,
+      "lon": -70.66,
+      "minElevation": 10,
+      "pricePerMin": 15,
+      "online": true,
+      "weatherRisk": 15
+    },
+    {
+      "name": "Fairbanks",
+      "lat": 64.86,
+      "lon": -147.85,
+      "minElevation": 10,
+      "pricePerMin": 22,
+      "online": true,
+      "weatherRisk": 50
+    }
+  ]
+}
